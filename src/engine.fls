@@ -28,6 +28,12 @@
       (reset! engine-catalog-snapshot nil)
       true)))
 
+(defn engine-wal-path []
+  (let [configured (env-get "AFJ_ENGINE_WAL")]
+    (if (nil? configured)
+      "/tmp/afj-db95-engine-commit.wal"
+      configured)))
+
 (defn engine-wal-append [path record]
   (let [fd (if (file_exists path)
              (fd_open path "a")
@@ -37,12 +43,24 @@
     (fd_close fd))
   true)
 
+(defn engine-wal-apply-record [record]
+  (if (= (get record "op") "commit")
+    (reset! engine-catalog-snapshot nil)
+    nil)
+  true)
+
+(defn engine-wal-replay [path]
+  (if (not (file_exists path))
+    true
+    (do
+      (doseq [line (str_lines (file_read path))]
+        (if (= (str_trim line) "")
+          nil
+          (engine-wal-apply-record (json-parse line))))
+      true)))
+
 (defn engine-catalog-commit []
-  (let [configured (env-get "AFJ_ENGINE_WAL")
-        path (if (nil? configured)
-               "/tmp/afj-db95-engine-commit.wal"
-               configured)]
-    (engine-wal-append path {"op" "commit"}))
+  (engine-wal-append (engine-wal-path) {"op" "commit"})
   (reset! engine-catalog-snapshot nil)
   true)
 
