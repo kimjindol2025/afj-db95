@@ -45,7 +45,16 @@
 
 (defn engine-wal-apply-record [record]
   (if (= (get record "op") "commit")
-    (reset! engine-catalog-snapshot nil)
+    (do
+      (if (has-key? record "catalog")
+        (reset! engine-catalog
+                (engine-catalog-copy (get record "catalog")))
+        nil)
+      (if (has-key? record "indexes")
+        (reset! engine-indexes
+                (engine-catalog-copy (get record "indexes")))
+        nil)
+      (reset! engine-catalog-snapshot nil))
     nil)
   true)
 
@@ -60,7 +69,10 @@
       true)))
 
 (defn engine-catalog-commit []
-  (engine-wal-append (engine-wal-path) {"op" "commit"})
+  (engine-wal-append (engine-wal-path)
+                     {"op" "commit"
+                      "catalog" (engine-catalog-copy (deref engine-catalog))
+                      "indexes" (engine-catalog-copy (deref engine-indexes))})
   (reset! engine-catalog-snapshot nil)
   true)
 
