@@ -386,11 +386,14 @@
     (let [ast (parse-sql query)]
       (if (and (= (get ast "type") "transaction")
                (or (= (get ast "op") "BEGIN")
-                   (= (get ast "op") "ROLLBACK")))
+                   (= (get ast "op") "ROLLBACK")
+                   (= (get ast "op") "COMMIT")))
         (do
           (if (= (get ast "op") "BEGIN")
             (engine-catalog-begin)
-            (engine-catalog-rollback))
+            (if (= (get ast "op") "ROLLBACK")
+              (engine-catalog-rollback)
+              (engine-catalog-commit)))
           (swap! mariadb-wire-sessions assoc conn
                  (assoc (get (deref mariadb-wire-sessions) conn)
                         "transaction-active" (= (get ast "op") "BEGIN")))

@@ -28,6 +28,10 @@
       (reset! engine-catalog-snapshot nil)
       true)))
 
+(defn engine-catalog-commit []
+  (reset! engine-catalog-snapshot nil)
+  true)
+
 ;; A real runtime probe keeps the existing callback path on older hosts.
 ;; This is an optional generic collection operation, not a constraint bypass.
 (define engine-native-field-eq-available
