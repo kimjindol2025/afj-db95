@@ -28,7 +28,21 @@
       (reset! engine-catalog-snapshot nil)
       true)))
 
+(defn engine-wal-append [path record]
+  (let [fd (if (file_exists path)
+             (fd_open path "a")
+             (fd_create path))]
+    (fd_write fd (str (json_str record) "\n"))
+    (fd_fsync fd)
+    (fd_close fd))
+  true)
+
 (defn engine-catalog-commit []
+  (let [configured (env-get "AFJ_ENGINE_WAL")
+        path (if (nil? configured)
+               "/tmp/afj-db95-engine-commit.wal"
+               configured)]
+    (engine-wal-append path {"op" "commit"}))
   (reset! engine-catalog-snapshot nil)
   true)
 
