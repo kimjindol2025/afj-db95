@@ -83,6 +83,7 @@
 ;; Minimal native protocol session state. The query engine remains the
 ;; FreeLang executor; this module only translates MariaDB packets.
 (define mariadb-wire-sessions (atom {}))
+(define mariadb-wire-wal-replayed (atom false))
 (define mariadb-wire-scramble (utf8-encode "afjdb95-native-key12"))
 (define mariadb-client-protocol-41 512)
 (define mariadb-server-capabilities 172545)
@@ -482,6 +483,11 @@
 (defn mariadb-wire-handler [event conn payload peer]
   (if (or (= event "connect") (= event "accept"))
     (do
+      (if (not (deref mariadb-wire-wal-replayed))
+        (do
+          (engine-wal-replay (engine-wal-path))
+          (reset! mariadb-wire-wal-replayed true))
+        nil)
       (swap! mariadb-wire-sessions assoc conn
              {"phase" "handshake" "buffer" "" "prepared" {}
               "next-statement-id" 1 "transaction-active" false})
