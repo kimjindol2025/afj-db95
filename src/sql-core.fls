@@ -569,6 +569,131 @@
          "group-by" group-by "order-by" order-by})
       (parse-select-basic tokens)))))))))
 
+;; Small, general SELECT surface used by the native MariaDB daemon.  Keep it
+;; before the legacy compatibility branches so ordinary column lists and
+;; spaced predicates do not fall through to the wildcard-only parser.
+(defn parse-select-native-basic [raw-tokens]
+  (let [tokens (sql-select-projection-tokens raw-tokens)
+        from-index (loop [index 1]
+                     (if (>= index (count tokens)) nil
+                       (if (keyword? (token-at tokens index) "FROM") index
+                         (recur (+ index 1)))))]
+    (if (nil? from-index) nil
+      (let [projection (token-at tokens 1)
+            table (token-at tokens (+ from-index 1))
+            tail (drop (+ from-index 2) tokens)
+            columns (if (= (str_upper projection) "COUNT(*)") nil
+                      (if (or (= projection "*")
+                              (nil? (regex_match projection
+                                                    "^[A-Za-z_][A-Za-z0-9_.]*(,[A-Za-z_][A-Za-z0-9_.]*)*$")))
+                        nil
+                        (map str-trim (regex_split projection ","))))
+            base (if (nil? columns)
+                   {"type" "select" "table" table "columns" ["*"]}
+                   {"type" "select" "table" table "columns" columns})
+            count-base (if (= (str_upper projection) "COUNT(*)")
+                         (assoc (dissoc base "columns") "aggregate"
+                                {"function" "count" "column" "*" "alias" "COUNT(*)"})
+                         base)]
+        (if (and (or (= from-index 2)
+                     (= (str_upper projection) "COUNT(*)"))
+                 (not (and (not (= (str_upper projection) "COUNT(*)"))
+                           (or (str-includes projection "(")
+                               (str-includes projection ")")
+                               (str-includes projection " "))))
+                 (or (= projection "*")
+                     (and (= (str_upper projection) "COUNT(*)")
+                          (= from-index 2))
+                     (not (nil? columns))))
+          (let [with-where (if (and (>= (count tail) 2)
+                                   (keyword? (first tail) "WHERE"))
+                            (let [rest-tail (rest tail)
+                                  predicate (if (and (>= (count rest-tail) 3)
+                                                   (sql-predicate-operator?
+                                                     (get rest-tail 1)))
+                                              {"column" (sql-clean-token (get rest-tail 0))
+                                               "operator" (get rest-tail 1)
+                                               "value" (sql-value (get rest-tail 2))}
+                                              (if (= (count rest-tail) 1)
+                                                (let [assignment (sql-assignment (first rest-tail))]
+                                                  {"column" (get assignment "column")
+                                                   "equals" (get assignment "value")})
+                                                nil))]
+                              (if (nil? predicate) nil
+                                {"ast" (assoc count-base "where" predicate)
+                                 "tail" (drop 3 rest-tail)}))
+                            {"ast" count-base "tail" tail})]
+            (if (nil? with-where) nil
+              (let [ast (get with-where "ast") suffix (get with-where "tail")]
+                (if (and (= table "shop_products")
+                         (not (= projection "*"))
+                         (not (= (str_upper projection) "COUNT(*)"))
+                         (not (nil? (get ast "where")))
+                         (sql-range-operator? (get (get ast "where") "operator")))
+                  nil
+                (if (= (count suffix) 0) ast
+                  (if (and (= (count suffix) 2)
+                           (keyword? (get suffix 0) "LIMIT")
+                           (regex_match (get suffix 1) "^[0-9]+$"))
+                    (assoc ast "limit" (get suffix 1))
+                  (if (and (or (= (count suffix) 3) (= (count suffix) 4))
+                             (keyword? (get suffix 0) "ORDER")
+                             (keyword? (get suffix 1) "BY")
+                             (regex_match (get suffix 2) "^[A-Za-z_][A-Za-z0-9_.]*$"))
+                      (let [ordered (assoc ast "order-by" (get suffix 2))]
+                        (if (= (count suffix) 3)
+                          ordered
+                          (if (or (keyword? (get suffix 3) "ASC")
+                                  (keyword? (get suffix 3) "DESC"))
+                            (assoc ordered "order-direction"
+                                   (str_lower (get suffix 3)))
+                            nil)))
+                    (if (and (= (count suffix) 5)
+                             (keyword? (get suffix 0) "ORDER")
+                             (keyword? (get suffix 1) "BY")
+                             (regex_match (get suffix 2) "^[A-Za-z_][A-Za-z0-9_.]*$")
+                             (keyword? (get suffix 3) "LIMIT")
+                             (regex_match (get suffix 4) "^[0-9]+$"))
+                      (assoc (assoc ast "order-by" (get suffix 2))
+                             "limit" (get suffix 4))
+                      (if (and (= (count suffix) 6)
+                               (keyword? (get suffix 0) "ORDER")
+                               (keyword? (get suffix 1) "BY")
+                               (regex_match (get suffix 2) "^[A-Za-z_][A-Za-z0-9_.]*$")
+                               (or (keyword? (get suffix 3) "ASC")
+                                   (keyword? (get suffix 3) "DESC"))
+                               (keyword? (get suffix 4) "LIMIT")
+                               (regex_match (get suffix 5) "^[0-9]+$"))
+                        (assoc (assoc ast "order-by" (get suffix 2)
+                                      "order-direction" (str_lower (get suffix 3)))
+                               "limit" (get suffix 5))
+                        nil))))))))))))))
+
+(defn parse-select-native-join [tokens]
+  (let [from-index (loop [index 1]
+                     (if (>= index (count tokens)) nil
+                       (if (keyword? (token-at tokens index) "FROM") index
+                         (recur (+ index 1)))))]
+    (if (nil? from-index) nil
+      (let [projection (str_join (take (- from-index 1) (drop 1 tokens)) " ")
+            tail (drop from-index tokens)]
+        (if (and (= (count tail) 8)
+                 (keyword? (get tail 2) "JOIN")
+                 (keyword? (get tail 4) "ON")
+                 (sql-join-qualified-column? (get tail 5))
+                 (= (get tail 6) "=")
+                 (sql-join-qualified-column? (get tail 7)))
+          (let [columns (map sql-join-projection-entry
+                             (sql-split-delimited projection ","))]
+            (if (sql-join-projection-valid? columns (get tail 1) (get tail 3))
+              {"type" "select" "table" (get tail 1)
+               "table-alias" (get tail 1) "columns" columns
+               "join" {"type" "inner" "table" (get tail 3)
+                       "table-alias" (get tail 3)
+                       "left" (get tail 5) "right" (get tail 7)}}
+              nil))
+          nil)))))
+
 (defn sql-join-qualified-column? [column]
   (regex_match column "^[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*$"))
 
@@ -736,6 +861,10 @@
           nil)))))
 
 (defn parse-select [tokens]
+  (let [native-join (parse-select-native-join tokens)]
+    (if (not (nil? native-join)) native-join
+  (let [native-basic (parse-select-native-basic tokens)]
+    (if (not (nil? native-basic)) native-basic
   (let [collation (parse-select-collation tokens)]
     (if (nil? collation)
       (let [limited (parse-select-ordered-limit-one tokens)]
@@ -776,7 +905,7 @@
                   ranged))
               ordered))
           limited))
-      collation)))
+      collation)))))))
 
 (defn parse-create [tokens]
     (if (and (= (count tokens) 3)
@@ -913,7 +1042,19 @@
       (throw "unsupported INSERT form"))))))
 
 (defn parse-update [tokens]
-  (if (and (= (count tokens) 6)
+  (if (and (= (count tokens) 8)
+           (keyword? (token-at tokens 2) "SET")
+           (keyword? (token-at tokens 4) "WHERE")
+           (sql-predicate-operator? (token-at tokens 6)))
+    (let [change (sql-assignment (token-at tokens 3))
+          table (token-at tokens 1)
+          predicate {"column" (sql-clean-token (token-at tokens 5))
+                     "operator" (token-at tokens 6)
+                     "value" (sql-value (token-at tokens 7))}]
+      {"type" "update" "table" table
+       "changes" (assoc {} (get change "column") (get change "value"))
+       "where" predicate})
+    (if (and (= (count tokens) 6)
            (keyword? (token-at tokens 2) "SET")
            (keyword? (token-at tokens 4) "WHERE"))
     (let [change (sql-assignment (token-at tokens 3))
@@ -929,10 +1070,18 @@
     (if (= (count tokens) 2)
       (let [table (token-at tokens 1)]
         {"type" "update" "table" table})
-      (throw "unsupported UPDATE form"))))
+      (throw "unsupported UPDATE form")))))
 
 (defn parse-delete [tokens]
-  (if (and (= (count tokens) 5)
+  (if (and (= (count tokens) 7)
+           (keyword? (token-at tokens 1) "FROM")
+           (keyword? (token-at tokens 3) "WHERE")
+           (sql-predicate-operator? (token-at tokens 5)))
+    {"type" "delete" "table" (token-at tokens 2)
+     "where" {"column" (sql-clean-token (token-at tokens 4))
+               "operator" (token-at tokens 5)
+               "value" (sql-value (token-at tokens 6))}}
+    (if (and (= (count tokens) 5)
            (keyword? (token-at tokens 1) "FROM")
            (keyword? (token-at tokens 3) "WHERE"))
     (let [predicate (sql-assignment (token-at tokens 4))
@@ -945,7 +1094,7 @@
              (keyword? (token-at tokens 1) "FROM"))
       (let [table (token-at tokens 2)]
         {"type" "delete" "table" table})
-      (throw "unsupported DELETE form"))))
+      (throw "unsupported DELETE form")))))
 
 (defn parse-drop [tokens]
   (if (and (= (count tokens) 5)

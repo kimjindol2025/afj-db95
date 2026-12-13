@@ -3,6 +3,7 @@
 
 (define engine-catalog (atom {}))
 (define engine-catalog-snapshot (atom nil))
+(define engine-catalog-transaction-owner (atom nil))
 (define engine-databases (atom {}))
 (define engine-indexes (atom {}))
 
@@ -10,23 +11,38 @@
   (json-parse (json_str catalog)))
 
 (defn engine-catalog-begin []
+  (engine-catalog-begin-owner nil))
+
+(defn engine-catalog-begin-owner [owner]
   (reset! engine-catalog-snapshot
           {"catalog" (engine-catalog-copy (deref engine-catalog))
-           "indexes" (engine-catalog-copy (deref engine-indexes))})
+           "indexes" (engine-catalog-copy (deref engine-indexes))
+           "databases" (engine-catalog-copy (deref engine-databases))})
+  (reset! engine-catalog-transaction-owner owner)
   true)
 
 (defn engine-catalog-rollback []
+  (engine-catalog-rollback-owner nil))
+
+(defn engine-catalog-rollback-owner [owner]
   (if (nil? (deref engine-catalog-snapshot))
     false
-    (do
+    (if (and (not (nil? (deref engine-catalog-transaction-owner)))
+             (not (= owner (deref engine-catalog-transaction-owner))))
+      false
+      (do
       (reset! engine-catalog
               (engine-catalog-copy
                 (get (deref engine-catalog-snapshot) "catalog")))
       (reset! engine-indexes
               (engine-catalog-copy
                 (get (deref engine-catalog-snapshot) "indexes")))
+      (reset! engine-databases
+              (engine-catalog-copy
+                (get (deref engine-catalog-snapshot) "databases" {})))
       (reset! engine-catalog-snapshot nil)
-      true)))
+      (reset! engine-catalog-transaction-owner nil)
+      true))))
 
 (defn engine-wal-path []
   (let [configured (env-get "AFJ_ENGINE_WAL")]
@@ -54,8 +70,16 @@
         (reset! engine-indexes
                 (engine-catalog-copy (get record "indexes")))
         nil)
+      (if (has-key? record "databases")
+        (reset! engine-databases
+                (engine-catalog-copy (get record "databases")))
+        nil)
       (reset! engine-catalog-snapshot nil))
-    nil)
+    (if (= (get record "op") "auto")
+      (do
+        (execute-ast (get record "ast"))
+        (reset! engine-catalog-snapshot nil))
+      nil))
   true)
 
 (defn engine-wal-replay [path]
@@ -69,11 +93,31 @@
       true)))
 
 (defn engine-catalog-commit []
-  (engine-wal-append (engine-wal-path)
-                     {"op" "commit"
-                      "catalog" (engine-catalog-copy (deref engine-catalog))
-                      "indexes" (engine-catalog-copy (deref engine-indexes))})
-  (reset! engine-catalog-snapshot nil)
+  (engine-catalog-commit-owner nil))
+
+(defn engine-catalog-commit-owner [owner]
+  (if (and (not (nil? (deref engine-catalog-transaction-owner)))
+           (not (= owner (deref engine-catalog-transaction-owner))))
+    true
+    (do
+      (engine-wal-append (engine-wal-path)
+                         {"op" "commit"
+                          "catalog" (engine-catalog-copy (deref engine-catalog))
+                          "indexes" (engine-catalog-copy (deref engine-indexes))
+                          "databases" (engine-catalog-copy (deref engine-databases))})
+      (reset! engine-catalog-snapshot nil)
+      (reset! engine-catalog-transaction-owner nil)
+      true)))
+
+(defn engine-catalog-state []
+  {"catalog" (engine-catalog-copy (deref engine-catalog))
+   "indexes" (engine-catalog-copy (deref engine-indexes))
+   "databases" (engine-catalog-copy (deref engine-databases))})
+
+(defn engine-catalog-restore-state [state]
+  (reset! engine-catalog (engine-catalog-copy (get state "catalog")))
+  (reset! engine-indexes (engine-catalog-copy (get state "indexes")))
+  (reset! engine-databases (engine-catalog-copy (get state "databases")))
   true)
 
 ;; A real runtime probe keeps the existing callback path on older hosts.
@@ -820,6 +864,95 @@
 (defn engine-key [qualified]
   (last (regex_split qualified "\\.")))
 
+;; A table created without a column list has no declared schema and retains the
+;; historical permissive name lookup.  Once columns are declared, however,
+;; missing names must be rejected before row evaluation turns them into NULL.
+(defn engine-declared-columns [table]
+  (map (fn [column] (get column "name"))
+       (get (get table "schema" {}) "columns" [])))
+
+(defn engine-column-declared? [table column]
+  (let [declared (engine-declared-columns table)]
+    (or (= (count declared) 0)
+        (contains? declared column))))
+
+(defn engine-validate-column-reference [reference base-table join]
+  (let [parts (regex_split reference "\\.")
+        qualified (= (count parts) 2)
+        qualifier (if qualified (first parts) nil)
+        column (if qualified (last parts) reference)
+        target (if (and qualified (not (nil? join))
+                     (or (= qualifier (get join "table"))
+                         (= qualifier (get join "table-alias"))))
+                (engine-table (get join "table"))
+                base-table)
+        valid-qualifier (or (not qualified)
+                            (= qualifier (get base-table "name"))
+                            (= qualifier (get join "table"))
+                            (= qualifier (get join "table-alias")))]
+    (if (and (or (= (count (engine-declared-columns base-table)) 0)
+                 valid-qualifier)
+             (engine-column-declared? target column))
+      true
+      (throw (str "unknown column: " reference)))))
+
+(defn engine-validate-select-columns [ast table]
+  (let [join (get ast "join")
+        columns (get ast "columns")]
+    (if (or (nil? columns) (= columns ["*"])) nil
+      (doseq [column columns]
+        (if (string? column)
+          (engine-validate-column-reference column table join)
+          (do
+            (engine-validate-column-reference (get column "left") table join)
+            (engine-validate-column-reference (get column "right") table join)))))
+    (let [where (get ast "where")]
+      (if (nil? where) nil
+        (if (has-key? where "and")
+          (doseq [predicate (get where "and")]
+            (engine-validate-column-reference
+              (get predicate "column") table join))
+          (engine-validate-column-reference
+            (get where "column") table join))))
+    (if (nil? (get ast "order-by")) nil
+      (engine-validate-column-reference (get ast "order-by") table join))
+    (let [aggregate (get ast "aggregate")]
+      (if (or (nil? aggregate)
+              (= (get aggregate "column") "*")) nil
+        (if (string? (get aggregate "expression"))
+          (engine-validate-column-reference
+            (get aggregate "expression") table join)
+          (engine-validate-column-reference
+            (get aggregate "column") table join))))
+    (if (nil? (get ast "group-by")) nil
+      (doseq [column (get ast "group-by")]
+        (engine-validate-column-reference column table join)))
+    true))
+
+(defn engine-validate-write-column-list [columns table]
+  (if (= (count columns) 0)
+    true
+    (if (engine-validate-column-reference (first columns) table nil)
+      (engine-validate-write-column-list (rest columns) table)
+      false)))
+
+(defn engine-validate-write-columns [ast table]
+  (let [where (get ast "where")]
+    (if (nil? where)
+      (engine-validate-write-column-list (keys (get ast "changes" {})) table)
+      (if (has-key? where "and")
+        (if (engine-validate-write-column-list
+              (map (fn [predicate] (get predicate "column"))
+                   (get where "and")) table)
+          (engine-validate-write-column-list
+            (keys (get ast "changes" {})) table)
+          false)
+        (if (engine-validate-column-reference
+              (get where "column") table nil)
+          (engine-validate-write-column-list
+            (keys (get ast "changes" {})) table)
+          false)))))
+
 (defn engine-qualify-row [row alias]
   (if (nil? alias)
     row
@@ -858,9 +991,13 @@
                 (throw "unsupported LIKE pattern")))
             (throw "unsupported LIKE pattern"))
         (if (= operator "=")
-          (= left right)
+          (if (and (number? left-number) (number? right-number))
+            (= left-number right-number)
+            (= left right))
           (if (or (= operator "!=") (= operator "<>"))
-            (not (= left right))
+            (if (and (number? left-number) (number? right-number))
+              (not (= left-number right-number))
+              (not (= left right)))
             (if (= operator ">") (> left-number right-number)
               (if (= operator ">=") (>= left-number right-number)
                 (if (= operator "<") (< left-number right-number)
@@ -1321,13 +1458,14 @@
                           "sort-key" (if (or (= collation "utf8mb4_general_ci")
                                              (= collation "utf8_general_ci"))
                                        (str_lower (str (get row key)))
-                                       (get row key))})
+                                       (engine-composite-order-value (get row key)))})
                        rows)
         sorted (arr_sort_by decorated "sort-key")]
     (map (fn [entry] (get entry "row")) sorted)))
 
 (defn execute-select [ast]
   (let [table (engine-table (get ast "table"))
+        _validated (engine-validate-select-columns ast table)
         where (get ast "where")
         index-key (if (nil? where)
                     nil
@@ -1387,10 +1525,16 @@
                             ordered)
         limited (if (nil? (get ast "limit"))
                   direction-ordered
-                  (take (get ast "limit")
+                  (let [limit-token (get ast "limit")
+                        limit (if (number? limit-token)
+                                limit-token
+                                (if (regex_match limit-token "^[0-9]+$")
+                                  (str-to-num limit-token)
+                                  (throw "INVALID_LIMIT")))]
+                  (take limit
                         (if (has-key? ast "offset")
                           (drop (get ast "offset") direction-ordered)
-                          direction-ordered)))]
+                          direction-ordered))))]
     (if (not (nil? (get ast "aggregate")))
       (let [aggregate-rows (engine-aggregate-count
                              joined
@@ -1428,11 +1572,13 @@
   (let [name (get ast "table")
         table (engine-table name)
         where (get ast "where")
-        rows (map (fn [row]
-                    (if (engine-match? row where)
-                      (obj-merge row (get ast "changes"))
-                      row))
-                  (get table "rows"))]
+        rows (if (engine-validate-write-columns ast table)
+               (map (fn [row]
+                      (if (engine-match? row where)
+                        (obj-merge row (get ast "changes"))
+                        row))
+                    (get table "rows"))
+               [])]
     (let [updated-table (dissoc (assoc table "rows" rows)
                                 "page-indexes")]
       (reset! engine-catalog (assoc (deref engine-catalog) name updated-table))
@@ -1443,11 +1589,13 @@
   (let [name (get ast "table")
         table (engine-table name)
         where (get ast "where")
-        rows (if (nil? where)
-               []
-               (filter (fn [row]
-                         (not (engine-match? row where)))
-                       (get table "rows")))]
+        rows (if (engine-validate-write-columns ast table)
+               (if (nil? where)
+                 []
+                 (filter (fn [row]
+                           (not (engine-match? row where)))
+                         (get table "rows")))
+               [])]
     (let [updated-table (dissoc (assoc table "rows" rows)
                                 "page-indexes")]
       (reset! engine-catalog (assoc (deref engine-catalog) name updated-table))

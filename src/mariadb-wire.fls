@@ -96,6 +96,23 @@
         "development-only")
       configured)))
 
+(defn mariadb-wire-other-transaction? [conn]
+  (first (filter (fn [key]
+                   (and (not (= key conn))
+                        (get (get (deref mariadb-wire-sessions) key)
+                             "transaction-active")))
+                 (keys (deref mariadb-wire-sessions)))))
+
+(defn mariadb-wire-mutating? [ast]
+  (or (= (get ast "type") "create-table")
+      (= (get ast "type") "create-database")
+      (= (get ast "type") "alter-table")
+      (= (get ast "type") "drop-table")
+      (= (get ast "type") "drop-database")
+      (= (get ast "type") "insert")
+      (= (get ast "type") "update")
+      (= (get ast "type") "delete")))
+
 (defn mariadb-wire-login-capabilities [bytes]
   (if (< (buf-len bytes) 4)
     0
@@ -389,22 +406,46 @@
                (or (= (get ast "op") "BEGIN")
                    (= (get ast "op") "ROLLBACK")
                    (= (get ast "op") "COMMIT")))
-        (do
-          (if (= (get ast "op") "BEGIN")
-            (engine-catalog-begin)
-            (if (= (get ast "op") "ROLLBACK")
-              (engine-catalog-rollback)
-              (engine-catalog-commit)))
-          (swap! mariadb-wire-sessions assoc conn
-                 (assoc (get (deref mariadb-wire-sessions) conn)
-                        "transaction-active" (= (get ast "op") "BEGIN")))
-          (tcp-write conn (buf-to-binary
-                            (mariadb-packet 1 (mariadb-ok-payload 0 0)))))
-        (let [result (execute-ast ast)
-              rows (get result "rows")]
-          (if (nil? rows)
-            (tcp-write conn (buf-to-binary (mariadb-packet 1 (mariadb-ok-payload 0 0))))
-            (mariadb-wire-result conn 1 rows)))))
+        (if (and (= (get ast "op") "BEGIN")
+                 (mariadb-wire-other-transaction? conn))
+          (throw "TRANSACTION_BUSY")
+          (do
+            (if (= (get ast "op") "BEGIN")
+              (engine-catalog-begin-owner conn)
+              (if (= (get ast "op") "ROLLBACK")
+                (engine-catalog-rollback-owner conn)
+                (engine-catalog-commit-owner conn)))
+            (swap! mariadb-wire-sessions assoc conn
+                   (assoc (get (deref mariadb-wire-sessions) conn)
+                          "transaction-active" (= (get ast "op") "BEGIN")))
+            (tcp-write conn (buf-to-binary
+                              (mariadb-packet 1 (mariadb-ok-payload 0 0))))))
+        (if (and (mariadb-wire-mutating? ast)
+                 (not (get (get (deref mariadb-wire-sessions) conn)
+                           "transaction-active"))
+                 (mariadb-wire-other-transaction? conn))
+          (throw "TRANSACTION_BUSY")
+          (let [before (if (mariadb-wire-mutating? ast)
+                         (engine-catalog-state)
+                         nil)
+                result (execute-ast ast)
+                rows (get result "rows")]
+            ;; A successful write outside BEGIN is its own durable commit.
+            ;; This happens only after execute-ast succeeds, so failed writes
+            ;; never reach the WAL.
+            (if (and (mariadb-wire-mutating? ast)
+                     (not (get (get (deref mariadb-wire-sessions) conn)
+                               "transaction-active")))
+              (try
+                (engine-wal-append (engine-wal-path)
+                                   {"op" "auto" "ast" ast})
+                (catch [error]
+                  (engine-catalog-restore-state before)
+                  (throw error)))
+              nil)
+            (if (nil? rows)
+              (tcp-write conn (buf-to-binary (mariadb-packet 1 (mariadb-ok-payload 0 0))))
+              (mariadb-wire-result conn 1 rows))))))
     (catch [error]
       (tcp-write conn (buf-to-binary
                         (mariadb-packet 1
@@ -501,5 +542,11 @@
           (swap! mariadb-wire-sessions assoc conn
                  (assoc current "buffer" remaining))))
       (if (= event "close")
-        (swap! mariadb-wire-sessions dissoc conn)
+        (do
+          (let [state (get (deref mariadb-wire-sessions) conn)]
+            (if (and (not (nil? state))
+                     (get state "transaction-active"))
+              (engine-catalog-rollback-owner conn)
+              nil))
+          (swap! mariadb-wire-sessions dissoc conn))
         nil))))
