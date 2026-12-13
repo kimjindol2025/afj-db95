@@ -39,12 +39,16 @@
      (* (buf-read-u8 bytes (+ offset 2)) 65536)
      (* (buf-read-u8 bytes (+ offset 3)) 16777216)))
 
+(defn mariadb-read-u64le [bytes offset]
+  (+ (mariadb-read-u32le bytes offset)
+     (* (mariadb-read-u32le bytes (+ offset 4)) 4294967296)))
+
 (defn mariadb-read-str [bytes offset length]
   (utf8-decode-strict (buf-slice bytes offset length)))
 
 (defn mariadb-packet [sequence payload]
   (buf-concat [(mariadb-u24le (buf-len payload))
-               (buf-u8 sequence)
+               (buf-u8 (bit-and sequence 255))
                payload]))
 
 (defn mariadb-packet-complete? [bytes]
@@ -62,7 +66,14 @@
         length (buf-len encoded)]
     (if (< length 251)
       (buf-concat [(buf-u8 length) encoded])
-      (throw "MARIADB_LENENC_TOO_LARGE"))))
+      (if (< length 65536)
+        (buf-concat [(buf-u8 252) (buf-u8 (bit-and length 255))
+                     (buf-u8 (bit-and (bit_shr length 8) 255)) encoded])
+        (if (< length 16777216)
+          (buf-concat [(buf-u8 253) (buf-u8 (bit-and length 255))
+                       (buf-u8 (bit-and (bit_shr length 8) 255))
+                       (buf-u8 (bit-and (bit_shr length 16) 255)) encoded])
+          (throw "MARIADB_LENENC_TOO_LARGE"))))))
 
 (defn mariadb-lenenc-int [value]
   (if (< value 251)
@@ -241,6 +252,9 @@
                (buf-u8 0) (buf-u8 0) (buf-u8 0)
                (buf-u8 0) (buf-u8 0)]))
 
+(defn mariadb-wire-eof []
+  (buf-concat [(buf-u8 254) (buf-u8 0) (buf-u8 0) (buf-u8 2) (buf-u8 0)]))
+
 (defn mariadb-wire-value [value]
   (if (nil? value)
     (buf-u8 251)
@@ -249,12 +263,54 @@
 (defn mariadb-wire-row [row columns]
   (buf-concat (map (fn [column] (mariadb-wire-value (get row column))) columns)))
 
+(defn mariadb-wire-binary-null-byte [row columns byte-index index value]
+  (if (>= index (count columns))
+    (buf-u8 value)
+    (let [bit-index (+ index 2)
+          next-value (if (and (= (floor (/ bit-index 8)) byte-index)
+                             (nil? (get row (get columns index))))
+                       (bit_or value (bit_shl 1 (rem bit-index 8)))
+                       value)]
+      (mariadb-wire-binary-null-byte row columns byte-index (+ index 1)
+                                     next-value))))
+
+(defn mariadb-wire-binary-null-bitmap [row columns byte-index byte-count result]
+  (if (>= byte-index byte-count)
+    result
+    (mariadb-wire-binary-null-bitmap
+      row columns (+ byte-index 1) byte-count
+      (conj result (mariadb-wire-binary-null-byte
+                     row columns byte-index 0 0)))))
+
+(defn mariadb-wire-binary-row [row columns]
+  (let [bitmap-count (floor (/ (+ (count columns) 9) 8))
+        bitmap (buf-concat
+                 (mariadb-wire-binary-null-bitmap
+                   row columns 0 bitmap-count []))]
+    (buf-concat
+      [(buf-u8 0) bitmap
+       (buf-concat
+         (map (fn [column]
+                (if (nil? (get row column)) ""
+                  (mariadb-lenenc-string (str (get row column)))))
+              columns))])))
+
 (defn mariadb-wire-prepare-payload [statement-id parameter-count]
   (buf-concat [(buf-u8 0)
                (mariadb-u32le statement-id)
                (buf-u8 0) (buf-u8 0)
                (buf-u8 parameter-count) (buf-u8 0)
                (buf-u8 0) (buf-u8 0) (buf-u8 0)]))
+
+(defn mariadb-wire-prepare-parameters [conn start count index]
+  (if (< index count)
+    (do
+      (tcp-write conn (buf-to-binary
+                        (mariadb-packet (+ start index)
+                                        (mariadb-wire-column ""))))
+      (mariadb-wire-prepare-parameters conn start count (+ index 1)))
+    (tcp-write conn (buf-to-binary
+                      (mariadb-packet (+ start count) (mariadb-wire-eof))))))
 
 (defn mariadb-wire-parameter-literal [value]
   (if (nil? value)
@@ -307,9 +363,18 @@
   (mariadb-wire-bind-at statement 0 false 0 "" parameters))
 
 (defn mariadb-wire-lenenc-value [payload offset]
-  (let [length (buf-read-u8 payload offset)]
-    (let [value (mariadb-read-str payload (+ offset 1) length)]
-      {"value" value "next" (+ offset 1 length)})))
+  (let [marker (buf-read-u8 payload offset)
+        width (if (= marker 252) 2 (if (= marker 253) 3 0))
+        length (if (= width 0) marker
+                 (if (= width 2)
+                   (+ (buf-read-u8 payload (+ offset 1))
+                      (* 256 (buf-read-u8 payload (+ offset 2))))
+                   (+ (buf-read-u8 payload (+ offset 1))
+                      (* 256 (buf-read-u8 payload (+ offset 2)))
+                      (* 65536 (buf-read-u8 payload (+ offset 3))))))
+        start (+ offset 1 width)]
+    {"value" (mariadb-read-str payload start length)
+     "next" (+ start length)}))
 
 (defn mariadb-wire-null-parameter? [payload null-offset index]
   (let [bit-index (- index (* (floor (/ index 8)) 8))
@@ -326,16 +391,50 @@
       (conj result {"type" (buf-read-u8 payload offset)
                     "unsigned" (= (buf-read-u8 payload (+ offset 1)) 128)}))))
 
+(defn mariadb-wire-integer-value [payload offset width unsigned]
+  (let [raw (if (= width 1)
+              (buf-read-u8 payload offset)
+              (if (= width 2)
+                (+ (buf-read-u8 payload offset)
+                   (* 256 (buf-read-u8 payload (+ offset 1))))
+                (if (= width 3)
+                  (+ (buf-read-u8 payload offset)
+                     (* 256 (buf-read-u8 payload (+ offset 1)))
+                     (* 65536 (buf-read-u8 payload (+ offset 2))))
+                  (if (= width 4)
+                    (mariadb-read-u32le payload offset)
+                    (mariadb-read-u64le payload offset)))))
+        sign-limit (if (= width 1) 128
+                     (if (= width 2) 32768
+                       (if (= width 3) 8388608
+                         (if (= width 4) 2147483648 9223372036854775808))))]
+    (if (or unsigned (< raw sign-limit)) raw (- raw (* sign-limit 2)))))
+
+(defn mariadb-wire-double-value [payload offset]
+  (let [low (mariadb-read-u32le payload offset)
+        high (mariadb-read-u32le payload (+ offset 4))
+        sign (if (= (bit-and (bit_shr high 31) 1) 0) 1 -1)
+        exponent (bit-and (bit_shr high 20) 2047)
+        fraction (+ low (* (bit-and high 1048575) 4294967296))]
+    (if (= exponent 0)
+      (* sign fraction (math_pow 2 -1074))
+      (* sign (+ 1 (/ fraction 4503599627370496))
+           (math_pow 2 (- exponent 1023))))))
+
 (defn mariadb-wire-read-parameter [payload offset type]
   (let [kind (get type "type")]
     (if (= kind 6)
       {"value" nil "next" offset}
-      (if (= kind 3)
-        (let [value (mariadb-read-u32le payload offset)]
-          {"value" value "next" (+ offset 4)})
+      (if (or (= kind 1) (= kind 2) (= kind 3) (= kind 8) (= kind 9))
+        (let [width (if (= kind 1) 1 (if (= kind 2) 2 (if (= kind 3) 4 (if (= kind 9) 3 8))))]
+          {"value" (mariadb-wire-integer-value payload offset width
+                                                (get type "unsigned"))
+           "next" (+ offset width)})
         (if (or (= kind 15) (= kind 252) (= kind 253) (= kind 254))
           (mariadb-wire-lenenc-value payload offset)
-          (throw (str "UNSUPPORTED_PARAMETER_TYPE:" kind)))))))
+          (if (= kind 5)
+            {"value" (mariadb-wire-double-value payload offset) "next" (+ offset 8)}
+            (throw (str "UNSUPPORTED_PARAMETER_TYPE:" kind))))))))
 
 (defn mariadb-wire-read-parameters-at
   [payload offset null-offset index types result]
@@ -365,6 +464,9 @@
                                       (mariadb-wire-prepare-payload
                                         statement-id
                                         parameter-count))))
+    (if (> parameter-count 0)
+      (mariadb-wire-prepare-parameters conn 2 parameter-count 0)
+      nil)
     next-state))
 
 (defn mariadb-wire-execute [conn state payload]
@@ -377,7 +479,7 @@
                                         (mariadb-error-payload 1243
                                                                "PREPARED_NOT_FOUND"))))
       (if (= parameter-count 0)
-        (mariadb-wire-query conn (get entry "statement"))
+        (mariadb-wire-query conn (get entry "statement") true)
         (let [null-length (ceil (/ parameter-count 8))
               type-offset (+ 10 null-length)
               new-types (buf-read-u8 payload type-offset)
@@ -400,7 +502,7 @@
           (swap! mariadb-wire-sessions assoc conn next-state)
           (mariadb-wire-query conn
                               (mariadb-wire-bind (get entry "statement")
-                                                 (get decoded "values"))))))))
+                                                 (get decoded "values")) true))))))
 
 (defn mariadb-wire-result [conn sequence rows]
   (let [columns (if (= (count rows) 0) ["result"] (keys (first rows)))
@@ -427,7 +529,27 @@
                                                    (buf-u8 0)])))))
 )
 
-(defn mariadb-wire-query [conn query]
+(defn mariadb-wire-binary-result [conn sequence rows]
+  (let [columns (if (= (count rows) 0) ["result"] (keys (first rows)))
+        start sequence]
+    (tcp-write conn (buf-to-binary (mariadb-packet start (buf-u8 (count columns)))))
+    (doseq [index (range 0 (count columns))]
+      (tcp-write conn (buf-to-binary
+                        (mariadb-packet (+ start index 1)
+                                        (mariadb-wire-column (get columns index))))))
+    (tcp-write conn (buf-to-binary
+                      (mariadb-packet (+ start (count columns) 1)
+                                      (mariadb-wire-eof))))
+    (doseq [index (range 0 (count rows))]
+      (tcp-write conn (buf-to-binary
+                        (mariadb-packet (+ start (count columns) 2 index)
+                                        (mariadb-wire-binary-row
+                                          (get rows index) columns)))))
+    (tcp-write conn (buf-to-binary
+                      (mariadb-packet (+ start (count columns) 2 (count rows))
+                                      (mariadb-wire-eof))))))
+
+(defn mariadb-wire-query [conn query binary?]
   (try
     (let [ast (parse-sql query)]
       (if (and (= (get ast "type") "transaction")
@@ -490,7 +612,9 @@
                 (tcp-write conn (buf-to-binary
                                   (mariadb-packet 1
                                     (mariadb-ok-payload affected 0)))))
-              (mariadb-wire-result conn 1 rows))))))
+              (if binary?
+                (mariadb-wire-binary-result conn 1 rows)
+                (mariadb-wire-result conn 1 rows)))))))
     (catch [error]
       (tcp-write conn (buf-to-binary
                         (mariadb-packet 1
@@ -536,7 +660,8 @@
         (let [command (buf-read-u8 payload 0)]
         (if (= command 3)
           (mariadb-wire-query conn
-                              (mariadb-read-str payload 1 (- (buf-len payload) 1)))
+                              (mariadb-read-str payload 1 (- (buf-len payload) 1))
+                              false)
           (if (= command 22)
             (mariadb-wire-prepare conn state payload)
             (if (= command 23)

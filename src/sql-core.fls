@@ -69,11 +69,31 @@
           (regex_split (sql-normalize sql)
                        "\\s+(?=(?:[^']*'[^']*')*[^']*$)")))
 
+;; Strip syntax punctuation only while outside a quoted literal.  The old
+;; chained replacements also changed the value itself (for example
+;; 'a(b);c' became 'abc').
+(defn sql-clean-token-at [token index quoted result]
+  (if (>= index (count token))
+    (str-trim result)
+    (let [character (str-slice token index (+ index 1))
+          pair (str-slice token index (+ index 2))]
+      (if (and quoted (= pair "''"))
+        (sql-clean-token-at token (+ index 2) quoted (str result pair))
+        (if (= character "'")
+          (sql-clean-token-at token (+ index 1) (not quoted)
+                             (str result character))
+          (if (and (not quoted)
+                   (or (= character "(") (= character ")")
+                       (= character ";")))
+            (sql-clean-token-at token (+ index 1) quoted result)
+            (sql-clean-token-at token (+ index 1) quoted
+                               (str result character))))))))
+
 (defn sql-clean-token [token]
-  (str-trim
-    (str-replace-in
-      (str-replace-in
-        (str-replace-in token "(" "") ")" "") ";" "")))
+  (if (or (str-includes token "(") (str-includes token ")")
+          (str-includes token ";"))
+    (sql-clean-token-at token 0 false "")
+    (str-trim token)))
 
 (defn sql-count-column [token]
   (str-replace-in
@@ -113,7 +133,7 @@
        (sql-split-delimited values-token ",")))
 
 (defn sql-assignment [token]
-  (let [parts (regex_split token "=")]
+  (let [parts (sql-split-delimited token "=")]
     (let [column (sql-clean-token (get parts 0))
           value (sql-value (get parts 1))]
       {"column" column "value" value})))
@@ -1052,36 +1072,68 @@
         {"type" "insert" "table" table})
       (throw "unsupported INSERT form"))))))
 
+;; One quoted string and nothing else. Split instead of regex so that long
+;; values cannot hit the regex resource limit.
+(defn sql-single-string? [text]
+  (and (>= (count text) 2)
+       (str_starts_with text "'")
+       (str_ends_with text "'")
+       (not (str-includes
+              (str-replace-in (str-slice text 1 (- (count text) 1)) "''" "")
+              "'"))))
+
+;; UPDATE t SET col=value [WHERE col op value]. Exactly one assignment.
+;; Without WHERE every row changes, so only a literal value is accepted.
+(defn sql-update-literal? [text]
+  (or (keyword? text "TRUE")
+      (keyword? text "FALSE")
+      (keyword? text "NULL")
+      (regex_match text "^-?[0-9]+(\\.[0-9]+)?$")
+      (sql-single-string? text)))
+
+(defn sql-update-pair [tokens]
+  (let [parts (sql-split-delimited (str_join tokens " ") "=")]
+    (if (not (= (count parts) 2))
+      (throw "unsupported UPDATE form")
+      (let [column (str-trim (get parts 0))
+            value (str-trim (get parts 1))]
+        (if (or (not (regex_match column "^[A-Za-z_][A-Za-z0-9_]*$"))
+                (= value ""))
+          (throw "unsupported UPDATE form")
+          {"column" column "text" value})))))
+
+(defn sql-update-where [tokens]
+  (if (and (= (count tokens) 3) (sql-predicate-operator? (get tokens 1)))
+    {"column" (sql-clean-token (get tokens 0))
+     "operator" (get tokens 1)
+     "value" (sql-value (get tokens 2))}
+    (if (or (= (count tokens) 1)
+            (and (= (count tokens) 3) (= (get tokens 1) "=")))
+      (let [pair (sql-update-pair tokens)]
+        {"column" (get pair "column") "equals" (sql-value (get pair "text"))})
+      (throw "unsupported UPDATE form"))))
+
 (defn parse-update [tokens]
-  (if (and (= (count tokens) 8)
-           (keyword? (token-at tokens 2) "SET")
-           (keyword? (token-at tokens 4) "WHERE")
-           (sql-predicate-operator? (token-at tokens 6)))
-    (let [change (sql-assignment (token-at tokens 3))
-          table (token-at tokens 1)
-          predicate {"column" (sql-clean-token (token-at tokens 5))
-                     "operator" (token-at tokens 6)
-                     "value" (sql-value (token-at tokens 7))}]
-      {"type" "update" "table" table
-       "changes" (assoc {} (get change "column") (get change "value"))
-       "where" predicate})
-    (if (and (= (count tokens) 6)
-           (keyword? (token-at tokens 2) "SET")
-           (keyword? (token-at tokens 4) "WHERE"))
-    (let [change (sql-assignment (token-at tokens 3))
-          predicate (sql-assignment (token-at tokens 5))
-          table (token-at tokens 1)
-          change-column (get change "column")
-          change-value (get change "value")
-          predicate-column (get predicate "column")
-          predicate-value (get predicate "value")]
-      {"type" "update" "table" table
-       "changes" (assoc {} change-column change-value)
-       "where" {"column" predicate-column "equals" predicate-value}})
-    (if (= (count tokens) 2)
-      (let [table (token-at tokens 1)]
-        {"type" "update" "table" table})
-      (throw "unsupported UPDATE form")))))
+  (if (= (count tokens) 2)
+    {"type" "update" "table" (token-at tokens 1)}
+    (if (or (< (count tokens) 4) (not (keyword? (token-at tokens 2) "SET")))
+      (throw "unsupported UPDATE form")
+      (let [where-index (loop [index 3]
+                          (if (>= index (count tokens)) nil
+                            (if (keyword? (token-at tokens index) "WHERE") index
+                              (recur (+ index 1)))))
+            end (if (nil? where-index) (count tokens) where-index)
+            pair (sql-update-pair (take (- end 3) (drop 3 tokens)))]
+        (if (and (nil? where-index)
+                 (not (sql-update-literal? (get pair "text"))))
+          (throw "unsupported UPDATE form")
+          (let [ast {"type" "update" "table" (token-at tokens 1)
+                     "changes" (assoc {} (get pair "column")
+                                      (sql-value (get pair "text")))}]
+            (if (nil? where-index)
+              ast
+              (assoc ast "where"
+                     (sql-update-where (drop (+ where-index 1) tokens))))))))))
 
 (defn parse-delete [tokens]
   (if (and (= (count tokens) 7)

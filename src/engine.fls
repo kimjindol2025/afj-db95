@@ -1598,13 +1598,14 @@
         table (engine-table name)
         where (get ast "where")
         old-rows (get table "rows")
-        rows (if (engine-validate-write-columns ast table)
-               (map (fn [row]
-                      (if (engine-match? row where)
-                        (obj-merge row (get ast "changes"))
-                        row))
-                    (get table "rows"))
-               [])]
+        valid-columns (engine-validate-write-columns ast table)]
+    (if (not valid-columns)
+      (throw "UNKNOWN_COLUMN")
+      (let [rows (map (fn [row]
+                        (if (engine-match? row where)
+                          (obj-merge row (get ast "changes"))
+                          row))
+                      (get table "rows"))]
     (let [updated-table (dissoc (assoc table "rows" rows)
                                 "page-indexes")]
       (reset! engine-catalog (assoc (deref engine-catalog) name updated-table))
@@ -1613,7 +1614,7 @@
      "matched" (count (filter (fn [row] (engine-match? row where)) old-rows))
      "affected" (count (filter (fn [index]
                                   (not (= (get old-rows index) (get rows index))))
-                                (range 0 (count old-rows))) )}))
+                                (range 0 (count old-rows))) )}))))
 
 (defn execute-delete [ast]
   (let [name (get ast "table")
