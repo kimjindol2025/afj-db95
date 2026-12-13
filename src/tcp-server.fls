@@ -2157,10 +2157,14 @@
       result
       (throw "PARAMETER_COUNT_MISMATCH"))
     (let [character (str-slice statement index (+ index 1))]
-      (if (= character "'")
+      (if (and quoted (= (str-slice statement index (+ index 2)) "''"))
         (afj-tcp-bind-parameters-at
-          statement (+ index 1) (not quoted) parameter-index
-          (str result character) parameters)
+          statement (+ index 2) quoted parameter-index
+          (str result "''") parameters)
+        (if (= character "'")
+          (afj-tcp-bind-parameters-at
+            statement (+ index 1) (not quoted) parameter-index
+            (str result character) parameters)
         (if (and (not quoted) (= character "?"))
           (if (>= parameter-index (count parameters))
             (throw "PARAMETER_COUNT_MISMATCH")
@@ -2171,7 +2175,7 @@
               parameters))
           (afj-tcp-bind-parameters-at
             statement (+ index 1) quoted parameter-index
-            (str result character) parameters))))))
+            (str result character) parameters)))))))
 
 (defn afj-tcp-bind-parameters [statement parameters]
   (afj-tcp-bind-parameters-at statement 0 false 0 "" parameters))

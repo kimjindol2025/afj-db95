@@ -120,6 +120,25 @@
   (reset! engine-databases (engine-catalog-copy (get state "databases")))
   true)
 
+(defn engine-execute-committed-read [ast]
+  (let [working (engine-catalog-state)
+        snapshot (deref engine-catalog-snapshot)]
+    (if (nil? snapshot)
+      (execute-ast ast)
+      (try
+        (do
+          (engine-catalog-restore-state
+            {"catalog" (get snapshot "catalog")
+             "indexes" (get snapshot "indexes")
+             "databases" (get snapshot "databases" {})})
+          (let [result (execute-ast ast)]
+            (engine-catalog-restore-state working)
+            result))
+        (catch [error]
+          (do
+            (engine-catalog-restore-state working)
+            (throw error)))))))
+
 ;; A real runtime probe keeps the existing callback path on older hosts.
 ;; This is an optional generic collection operation, not a constraint bypass.
 (define engine-native-field-eq-available
@@ -1290,6 +1309,12 @@
                    [(get ast "row")]))
         existing (get table "rows")
         candidate (atom existing)]
+    ;; Named INSERT columns are schema references too. Validate the complete
+    ;; batch before publishing any row, so a bad multi-row statement is atomic.
+    (if (has-key? ast "rows")
+      (doseq [row new-rows]
+        (engine-validate-write-column-list (keys row) table))
+      nil)
     (doseq [row new-rows]
       (engine-validate-row (get table "schema" {}) row (deref candidate))
       (reset! candidate (conj (deref candidate) row)))
@@ -1572,6 +1597,7 @@
   (let [name (get ast "table")
         table (engine-table name)
         where (get ast "where")
+        old-rows (get table "rows")
         rows (if (engine-validate-write-columns ast table)
                (map (fn [row]
                       (if (engine-match? row where)
@@ -1583,12 +1609,17 @@
                                 "page-indexes")]
       (reset! engine-catalog (assoc (deref engine-catalog) name updated-table))
       (engine-rebuild-table-indexes name updated-table))
-    {"ok" true "type" "update" "rows" rows}))
+    {"ok" true "type" "update" "rows" rows
+     "matched" (count (filter (fn [row] (engine-match? row where)) old-rows))
+     "affected" (count (filter (fn [index]
+                                  (not (= (get old-rows index) (get rows index))))
+                                (range 0 (count old-rows))) )}))
 
 (defn execute-delete [ast]
   (let [name (get ast "table")
         table (engine-table name)
         where (get ast "where")
+        old-rows (get table "rows")
         rows (if (engine-validate-write-columns ast table)
                (if (nil? where)
                  []
@@ -1600,7 +1631,8 @@
                                 "page-indexes")]
       (reset! engine-catalog (assoc (deref engine-catalog) name updated-table))
       (engine-rebuild-table-indexes name updated-table))
-    {"ok" true "type" "delete" "rows" rows}))
+    {"ok" true "type" "delete" "rows" rows
+     "affected" (- (count old-rows) (count rows))}))
 
 (defn execute-ast [ast]
   (let [kind (get ast "type")]

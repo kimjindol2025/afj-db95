@@ -64,10 +64,22 @@
       (buf-concat [(buf-u8 length) encoded])
       (throw "MARIADB_LENENC_TOO_LARGE"))))
 
+(defn mariadb-lenenc-int [value]
+  (if (< value 251)
+    (buf-u8 value)
+    (if (< value 65536)
+      (buf-concat [(buf-u8 252) (buf-u8 (bit-and value 255))
+                   (buf-u8 (bit-and (bit_shr value 8) 255))])
+      (if (< value 16777216)
+        (buf-concat [(buf-u8 253) (buf-u8 (bit-and value 255))
+                     (buf-u8 (bit-and (bit_shr value 8) 255))
+                     (buf-u8 (bit-and (bit_shr value 16) 255))])
+        (throw "MARIADB_LENENC_INT_TOO_LARGE")))))
+
 (defn mariadb-ok-payload [affected last-id]
   (buf-concat [(buf-u8 0)
-               (buf-u8 affected)
-               (buf-u8 last-id)
+               (mariadb-lenenc-int affected)
+               (mariadb-lenenc-int last-id)
                (buf-u8 2)
                (buf-u8 0)
                (buf-u8 0)
@@ -86,6 +98,7 @@
 (define mariadb-wire-wal-replayed (atom false))
 (define mariadb-wire-scramble (utf8-encode "afjdb95-native-key12"))
 (define mariadb-client-protocol-41 512)
+(define mariadb-client-found-rows 2)
 (define mariadb-server-capabilities 172545)
 (define mariadb-wire-root-password
   (let [configured (env-get "AFJ_DB_ROOT_PASSWORD")
@@ -112,6 +125,16 @@
       (= (get ast "type") "insert")
       (= (get ast "type") "update")
       (= (get ast "type") "delete")))
+
+(defn mariadb-wire-read-committed [conn ast]
+  (let [owner (first (filter (fn [key]
+                               (get (get (deref mariadb-wire-sessions) key)
+                                    "transaction-active"))
+                             (keys (deref mariadb-wire-sessions))))
+        ]
+    (if (or (nil? owner) (= owner conn))
+      (execute-ast ast)
+      (engine-execute-committed-read ast))))
 
 (defn mariadb-wire-login-capabilities [bytes]
   (if (< (buf-len bytes) 4)
@@ -244,13 +267,15 @@
   (if (>= index (count statement))
     total
     (let [character (str-slice statement index (+ index 1))]
-      (if (= character "'")
-        (mariadb-wire-placeholder-count-at statement (+ index 1)
-                                            (not quoted) total)
+      (if (and quoted (= (str-slice statement index (+ index 2)) "''"))
+        (mariadb-wire-placeholder-count-at statement (+ index 2) quoted total)
+        (if (= character "'")
+          (mariadb-wire-placeholder-count-at statement (+ index 1)
+                                              (not quoted) total)
         (mariadb-wire-placeholder-count-at statement (+ index 1) quoted
                                             (if (and (not quoted) (= character "?"))
                                               (+ total 1)
-                                              total))))))
+                                              total)))))))
 
 (defn mariadb-wire-placeholder-count [statement]
   (mariadb-wire-placeholder-count-at statement 0 false 0))
@@ -261,9 +286,12 @@
       result
       (throw "PARAMETER_COUNT_MISMATCH"))
     (let [character (str-slice statement index (+ index 1))]
-      (if (= character "'")
-        (mariadb-wire-bind-at statement (+ index 1) (not quoted)
-                               parameter-index (str result character) parameters)
+      (if (and quoted (= (str-slice statement index (+ index 2)) "''"))
+        (mariadb-wire-bind-at statement (+ index 2) quoted parameter-index
+                               (str result "''") parameters)
+        (if (= character "'")
+          (mariadb-wire-bind-at statement (+ index 1) (not quoted)
+                                 parameter-index (str result character) parameters)
         (if (and (not quoted) (= character "?"))
           (if (>= parameter-index (count parameters))
             (throw "PARAMETER_COUNT_MISMATCH")
@@ -273,7 +301,7 @@
                    (mariadb-wire-parameter-literal (get parameters parameter-index)))
               parameters))
           (mariadb-wire-bind-at statement (+ index 1) quoted parameter-index
-                                 (str result character) parameters))))))
+            (str result character) parameters)))))))
 
 (defn mariadb-wire-bind [statement parameters]
   (mariadb-wire-bind-at statement 0 false 0 "" parameters))
@@ -428,7 +456,9 @@
           (let [before (if (mariadb-wire-mutating? ast)
                          (engine-catalog-state)
                          nil)
-                result (execute-ast ast)
+                result (if (mariadb-wire-mutating? ast)
+                         (execute-ast ast)
+                         (mariadb-wire-read-committed conn ast))
                 rows (get result "rows")]
             ;; A successful write outside BEGIN is its own durable commit.
             ;; This happens only after execute-ast succeeds, so failed writes
@@ -443,8 +473,23 @@
                   (engine-catalog-restore-state before)
                   (throw error)))
               nil)
-            (if (nil? rows)
-              (tcp-write conn (buf-to-binary (mariadb-packet 1 (mariadb-ok-payload 0 0))))
+            (if (or (nil? rows) (mariadb-wire-mutating? ast))
+              (let [session (get (deref mariadb-wire-sessions) conn)
+                    found-rows (and session
+                                    (= (bit-and (get session
+                                                     "client-capabilities" 0)
+                                                mariadb-client-found-rows)
+                                       mariadb-client-found-rows))
+                    affected (if (= (get ast "type") "update")
+                               (if found-rows (get result "matched" 0)
+                                 (get result "affected" 0))
+                               (if (= (get ast "type") "delete")
+                                 (get result "affected" 0)
+                                 (if (= (get ast "type") "insert")
+                                   (get result "count" 0) 0)))]
+                (tcp-write conn (buf-to-binary
+                                  (mariadb-packet 1
+                                    (mariadb-ok-payload affected 0)))))
               (mariadb-wire-result conn 1 rows))))))
     (catch [error]
       (tcp-write conn (buf-to-binary

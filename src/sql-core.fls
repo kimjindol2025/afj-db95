@@ -20,11 +20,13 @@
     sql
     (let [character (str-slice sql index (+ index 1))
           pair (str-slice sql index (+ index 2))]
-      (if (and (not quoted) (= pair "--"))
+      (if (and quoted (= pair "''"))
+        (sql-strip-comment-at sql (+ index 2) quoted)
+        (if (and (not quoted) (= pair "--"))
         (str-slice sql 0 index)
         (if (= character "'")
           (sql-strip-comment-at sql (+ index 1) (not quoted))
-          (sql-strip-comment-at sql (+ index 1) quoted))))))
+          (sql-strip-comment-at sql (+ index 1) quoted)))))))
 
 (defn sql-strip-comment [sql]
   (sql-strip-comment-at sql 0 false))
@@ -38,10 +40,14 @@
 (defn sql-split-delimited-at [text delimiter index quoted depth current parts]
   (if (>= index (count text))
     (conj parts current)
-    (let [character (str-slice text index (+ index 1))]
-      (if (= character "'")
-        (sql-split-delimited-at text delimiter (+ index 1) (not quoted)
-                                depth (str current character) parts)
+    (let [character (str-slice text index (+ index 1))
+          pair (str-slice text index (+ index 2))]
+      (if (and quoted (= pair "''"))
+        (sql-split-delimited-at text delimiter (+ index 2) quoted depth
+                                (str current pair) parts)
+        (if (= character "'")
+          (sql-split-delimited-at text delimiter (+ index 1) (not quoted)
+                                  depth (str current character) parts)
         (if (and (not quoted) (= character "("))
           (sql-split-delimited-at text delimiter (+ index 1) quoted
                                   (+ depth 1) (str current character) parts)
@@ -53,7 +59,7 @@
               (sql-split-delimited-at text delimiter (+ index 1) quoted depth
                                       "" (conj parts current))
               (sql-split-delimited-at text delimiter (+ index 1) quoted depth
-                                      (str current character) parts))))))))
+                                      (str current character) parts)))))))))
 
 (defn sql-split-delimited [text delimiter]
   (sql-split-delimited-at text delimiter 0 false 0 "" []))
@@ -81,7 +87,12 @@
       false
       (if (keyword? clean "NULL")
         nil
-        (str-replace-in clean "'" ""))))))
+        (if (and (>= (count clean) 2)
+                 (= (str-slice clean 0 1) "'")
+                 (= (str-slice clean (- (count clean) 1) (count clean)) "'"))
+          (str-replace-in
+            (str-slice clean 1 (- (count clean) 1)) "''" "'")
+          clean))))))
 
 (defn sql-row-from [columns values index row]
   (if (>= index (count columns))
