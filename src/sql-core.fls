@@ -15,18 +15,49 @@
 (defn sql-predicate-operator? [value]
   (or (= value "=") (sql-range-operator? value)))
 
+;; str-slice/str-index-of operate on character positions in this runtime.
+;; Jumping to the next quote avoids one FreeLang call per byte of a long
+;; literal; doubled single quotes are still retained as one SQL literal.
+(defn sql-quoted-end [sql index]
+  (let [tail (str-slice sql (+ index 1))
+        offset (str-index-of tail "'")]
+    (if (nil? offset)
+      (throw "UNTERMINATED_STRING_LITERAL")
+      (let [quote (+ index 1 offset)]
+        (if (= (str-slice sql (+ quote 1) (+ quote 2)) "'")
+          (if (= (str-slice sql (+ quote 2) (+ quote 3)) "'")
+            (let [after (str-slice sql (+ quote 3) (+ quote 4))]
+              (if (or (= after "") (= after ",") (= after ")")
+                      (= after ";") (= after " ") (= after "\t")
+                      (= after "\n") (= after "\r") (= after "=")
+                      (= after "+") (= after "-") (= after "*")
+                      (= after "<") (= after ">"))
+                (+ quote 2)
+                (throw "MALFORMED_STRING_LITERAL")))
+            (sql-quoted-end sql (+ quote 2)))
+          (let [after (str-slice sql (+ quote 1) (+ quote 2))]
+            (if (or (= after "") (= after ",") (= after ")")
+                    (= after ";") (= after " ") (= after "\t")
+                    (= after "\n") (= after "\r") (= after "=")
+                    (= after "+") (= after "-") (= after "*")
+                    (= after "<") (= after ">"))
+              quote
+              (throw "MALFORMED_STRING_LITERAL"))))))))
+
 (defn sql-strip-comment-at [sql index quoted]
   (if (>= index (count sql))
     sql
     (let [character (str-slice sql index (+ index 1))
           pair (str-slice sql index (+ index 2))]
-      (if (and quoted (= pair "''"))
+        (if (and (not quoted) (= character "'"))
+          (sql-strip-comment-at sql (+ (sql-quoted-end sql index) 1) false)
+        (if (and quoted (= pair "''"))
         (sql-strip-comment-at sql (+ index 2) quoted)
         (if (and (not quoted) (= pair "--"))
         (str-slice sql 0 index)
         (if (= character "'")
           (sql-strip-comment-at sql (+ index 1) (not quoted))
-          (sql-strip-comment-at sql (+ index 1) quoted)))))))
+          (sql-strip-comment-at sql (+ index 1) quoted))))))))
 
 (defn sql-strip-comment [sql]
   (sql-strip-comment-at sql 0 false))
@@ -37,62 +68,83 @@
       (str-trim (str-slice without-comment 0 (- (count without-comment) 1)))
       without-comment)))
 
-(defn sql-split-delimited-at [text delimiter index quoted depth current parts]
+(defn sql-split-delimited-at [text delimiter index start quoted depth parts]
   (if (>= index (count text))
-    (conj parts current)
+    (conj parts (str-slice text start index))
     (let [character (str-slice text index (+ index 1))
           pair (str-slice text index (+ index 2))]
-      (if (and quoted (= pair "''"))
-        (sql-split-delimited-at text delimiter (+ index 2) quoted depth
-                                (str current pair) parts)
+        (if (and (not quoted) (= character "'"))
+          (sql-split-delimited-at text delimiter
+            (+ (sql-quoted-end text index) 1) start false depth parts)
+        (if (and quoted (= pair "''"))
+        (sql-split-delimited-at text delimiter (+ index 2) start quoted depth parts)
         (if (= character "'")
-          (sql-split-delimited-at text delimiter (+ index 1) (not quoted)
-                                  depth (str current character) parts)
+          (sql-split-delimited-at text delimiter (+ index 1) start (not quoted)
+                                  depth parts)
         (if (and (not quoted) (= character "("))
-          (sql-split-delimited-at text delimiter (+ index 1) quoted
-                                  (+ depth 1) (str current character) parts)
+          (sql-split-delimited-at text delimiter (+ index 1) start quoted
+                                  (+ depth 1) parts)
           (if (and (not quoted) (= character ")"))
-            (sql-split-delimited-at text delimiter (+ index 1) quoted
-                                    (if (> depth 0) (- depth 1) 0)
-                                    (str current character) parts)
+            (sql-split-delimited-at text delimiter (+ index 1) start quoted
+                                    (if (> depth 0) (- depth 1) 0) parts)
             (if (and (not quoted) (= character delimiter) (= depth 0))
-              (sql-split-delimited-at text delimiter (+ index 1) quoted depth
-                                      "" (conj parts current))
-              (sql-split-delimited-at text delimiter (+ index 1) quoted depth
-                                      (str current character) parts)))))))))
+              (sql-split-delimited-at text delimiter (+ index 1) (+ index 1)
+                                      quoted depth (conj parts (str-slice text start index)))
+              (sql-split-delimited-at text delimiter (+ index 1) start quoted depth
+                                      parts))))))))))
 
 (defn sql-split-delimited [text delimiter]
-  (sql-split-delimited-at text delimiter 0 false 0 "" []))
+  (sql-split-delimited-at text delimiter 0 0 false 0 []))
+
+(defn sql-tokens-at [sql index start quoted parts]
+  (if (>= index (count sql))
+    (let [token (str_trim (str-slice sql start index))]
+      (if (= token "") parts (conj parts token)))
+    (let [character (str-slice sql index (+ index 1))
+          pair (str-slice sql index (+ index 2))
+          whitespace (or (= character " ") (= character "\t")
+                         (= character "\n") (= character "\r"))]
+      (if (and (not quoted) (= character "'"))
+        (sql-tokens-at sql (+ (sql-quoted-end sql index) 1) start false parts)
+      (if (and quoted (= pair "''"))
+        (sql-tokens-at sql (+ index 2) start quoted parts)
+        (if (= character "'")
+          (sql-tokens-at sql (+ index 1) start (not quoted) parts)
+          (if (and (not quoted) whitespace)
+            (let [token (str_trim (str-slice sql start index))]
+              (sql-tokens-at sql (+ index 1) (+ index 1) quoted
+                             (if (= token "") parts (conj parts token))))
+            (sql-tokens-at sql (+ index 1) start quoted parts))))))))
 
 (defn sql-tokens [sql]
-  (filter (fn [token] (not (= (str_trim token) "")))
-          (regex_split (sql-normalize sql)
-                       "\\s+(?=(?:[^']*'[^']*')*[^']*$)")))
+  (sql-tokens-at (sql-normalize sql) 0 0 false []))
 
 ;; Strip syntax punctuation only while outside a quoted literal.  The old
 ;; chained replacements also changed the value itself (for example
 ;; 'a(b);c' became 'abc').
-(defn sql-clean-token-at [token index quoted result]
+(defn sql-clean-token-at [token index start quoted parts]
   (if (>= index (count token))
-    (str-trim result)
+    (str-trim (str_join (conj parts (str-slice token start index)) ""))
     (let [character (str-slice token index (+ index 1))
           pair (str-slice token index (+ index 2))]
+      (if (and (not quoted) (= character "'"))
+        (sql-clean-token-at token (+ (sql-quoted-end token index) 1)
+                           start false parts)
       (if (and quoted (= pair "''"))
-        (sql-clean-token-at token (+ index 2) quoted (str result pair))
+        (sql-clean-token-at token (+ index 2) start quoted parts)
         (if (= character "'")
-          (sql-clean-token-at token (+ index 1) (not quoted)
-                             (str result character))
+          (sql-clean-token-at token (+ index 1) start (not quoted) parts)
           (if (and (not quoted)
                    (or (= character "(") (= character ")")
                        (= character ";")))
-            (sql-clean-token-at token (+ index 1) quoted result)
-            (sql-clean-token-at token (+ index 1) quoted
-                               (str result character))))))))
+            (sql-clean-token-at token (+ index 1) (+ index 1) quoted
+                               (conj parts (str-slice token start index)))
+            (sql-clean-token-at token (+ index 1) start quoted parts))))))))
 
 (defn sql-clean-token [token]
   (if (or (str-includes token "(") (str-includes token ")")
           (str-includes token ";"))
-    (sql-clean-token-at token 0 false "")
+    (sql-clean-token-at token 0 0 false [])
     (str-trim token)))
 
 (defn sql-count-column [token]

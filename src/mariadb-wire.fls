@@ -91,8 +91,9 @@
   (buf-concat [(buf-u8 0)
                (mariadb-lenenc-int affected)
                (mariadb-lenenc-int last-id)
+               ;; SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_NO_BACKSLASH_ESCAPES
                (buf-u8 2)
-               (buf-u8 0)
+               (buf-u8 2)
                (buf-u8 0)
                (buf-u8 0)]))
 
@@ -204,7 +205,7 @@
 ;; commonly used UTF-8 collation IDs that can be represented by that contract;
 ;; reject other client encodings instead of silently treating them as UTF-8.
 (defn mariadb-wire-supported-charset? [charset]
-  (or (= charset 33) (= charset 45)))
+  (or (= charset 33) (= charset 45) (= charset 224)))
 
 (defn mariadb-wire-bytes-equal? [left right index difference]
   (if (not (= (buf-len left) (buf-len right)))
@@ -223,14 +224,14 @@
 
 (defn mariadb-handshake-payload []
   (buf-concat [(buf-u8 10)
-               (utf8-encode "afj-db95-0.1") (buf-u8 0)
+               (utf8-encode "5.7.0-afj-db95-0.1") (buf-u8 0)
                (mariadb-u32le 1)
                (buf-slice mariadb-wire-scramble 0 8)
                (buf-u8 0)
                ;; CLIENT_LONG_PASSWORD | PROTOCOL_41 | TRANSACTIONS |
                ;; SECURE_CONNECTION | MULTI_RESULTS = 0x0002a201.
                (buf-u8 1) (buf-u8 162)
-               (buf-u8 33)
+               (buf-u8 45)
                (buf-u8 2) (buf-u8 0)
                (buf-u8 2) (buf-u8 0)
                (buf-u8 21)
@@ -246,14 +247,14 @@
                (mariadb-lenenc-string "")
                (mariadb-lenenc-string name)
                (mariadb-lenenc-string name)
-               (buf-u8 12) (buf-u8 33) (buf-u8 0)
+               (buf-u8 12) (buf-u8 45) (buf-u8 0)
                (buf-u8 0) (buf-u8 4) (buf-u8 0) (buf-u8 0)
                (buf-u8 253)
                (buf-u8 0) (buf-u8 0) (buf-u8 0)
                (buf-u8 0) (buf-u8 0)]))
 
 (defn mariadb-wire-eof []
-  (buf-concat [(buf-u8 254) (buf-u8 0) (buf-u8 0) (buf-u8 2) (buf-u8 0)]))
+  (buf-concat [(buf-u8 254) (buf-u8 2) (buf-u8 2) (buf-u8 2) (buf-u8 0)]))
 
 (defn mariadb-wire-value [value]
   (if (nil? value)
@@ -319,11 +320,41 @@
       (str value)
       (str "'" (str-replace-in (str value) "'" "''") "'"))))
 
+(defn mariadb-wire-quoted-end [statement index]
+  (let [tail (str-slice statement (+ index 1))
+        offset (str-index-of tail "'")]
+    (if (nil? offset)
+      (throw "UNTERMINATED_STRING_LITERAL")
+      (let [quote (+ index 1 offset)]
+        (if (= (str-slice statement (+ quote 1) (+ quote 2)) "'")
+          (if (= (str-slice statement (+ quote 2) (+ quote 3)) "'")
+            (let [after (str-slice statement (+ quote 3) (+ quote 4))]
+              (if (or (= after "") (= after ",") (= after ")")
+                      (= after ";") (= after " ") (= after "\t")
+                      (= after "\n") (= after "\r") (= after "=")
+                      (= after "+") (= after "-") (= after "*")
+                      (= after "<") (= after ">"))
+                (+ quote 2)
+                (throw "MALFORMED_STRING_LITERAL")))
+            (mariadb-wire-quoted-end statement (+ quote 2)))
+          (let [after (str-slice statement (+ quote 1) (+ quote 2))]
+            (if (or (= after "") (= after ",") (= after ")")
+                    (= after ";") (= after " ") (= after "\t")
+                    (= after "\n") (= after "\r") (= after "=")
+                    (= after "+") (= after "-") (= after "*")
+                    (= after "<") (= after ">"))
+              quote
+              (throw "MALFORMED_STRING_LITERAL"))))))))
+
 (defn mariadb-wire-placeholder-count-at [statement index quoted total]
   (if (>= index (count statement))
     total
     (let [character (str-slice statement index (+ index 1))]
-      (if (and quoted (= (str-slice statement index (+ index 2)) "''"))
+      (if (and (not quoted) (= character "'"))
+        (mariadb-wire-placeholder-count-at
+          statement (+ (mariadb-wire-quoted-end statement index) 1)
+          false total)
+        (if (and quoted (= (str-slice statement index (+ index 2)) "''"))
         (mariadb-wire-placeholder-count-at statement (+ index 2) quoted total)
         (if (= character "'")
           (mariadb-wire-placeholder-count-at statement (+ index 1)
@@ -331,36 +362,41 @@
         (mariadb-wire-placeholder-count-at statement (+ index 1) quoted
                                             (if (and (not quoted) (= character "?"))
                                               (+ total 1)
-                                              total)))))))
+                                              total))))))))
 
 (defn mariadb-wire-placeholder-count [statement]
   (mariadb-wire-placeholder-count-at statement 0 false 0))
 
-(defn mariadb-wire-bind-at [statement index quoted parameter-index result parameters]
+(defn mariadb-wire-bind-at [statement index quoted parameter-index start parts parameters]
   (if (>= index (count statement))
     (if (= parameter-index (count parameters))
-      result
+      (str_join (conj parts (str-slice statement start index)) "")
       (throw "PARAMETER_COUNT_MISMATCH"))
     (let [character (str-slice statement index (+ index 1))]
-      (if (and quoted (= (str-slice statement index (+ index 2)) "''"))
+      (if (and (not quoted) (= character "'"))
+        (mariadb-wire-bind-at
+          statement (+ (mariadb-wire-quoted-end statement index) 1)
+          false parameter-index start parts parameters)
+        (if (and quoted (= (str-slice statement index (+ index 2)) "''"))
         (mariadb-wire-bind-at statement (+ index 2) quoted parameter-index
-                               (str result "''") parameters)
+                               start parts parameters)
         (if (= character "'")
           (mariadb-wire-bind-at statement (+ index 1) (not quoted)
-                                 parameter-index (str result character) parameters)
+                                 parameter-index start parts parameters)
         (if (and (not quoted) (= character "?"))
           (if (>= parameter-index (count parameters))
             (throw "PARAMETER_COUNT_MISMATCH")
             (mariadb-wire-bind-at
               statement (+ index 1) quoted (+ parameter-index 1)
-              (str result
-                   (mariadb-wire-parameter-literal (get parameters parameter-index)))
+              (+ index 1)
+              (conj parts (str-slice statement start index)
+                    (mariadb-wire-parameter-literal (get parameters parameter-index)))
               parameters))
           (mariadb-wire-bind-at statement (+ index 1) quoted parameter-index
-            (str result character) parameters)))))))
+            start parts parameters))))))))
 
 (defn mariadb-wire-bind [statement parameters]
-  (mariadb-wire-bind-at statement 0 false 0 "" parameters))
+  (mariadb-wire-bind-at statement 0 false 0 0 [] parameters))
 
 (defn mariadb-wire-lenenc-value [payload offset]
   (let [marker (buf-read-u8 payload offset)
@@ -515,18 +551,14 @@
                                         (mariadb-wire-column (get columns index))))))
     (tcp-write conn (buf-to-binary
                       (mariadb-packet (+ start (count columns) 1)
-                                      (buf-concat [(buf-u8 254) (buf-u8 0)
-                                                   (buf-u8 0) (buf-u8 2)
-                                                   (buf-u8 0)]))))
+                                      (mariadb-wire-eof))))
     (doseq [index (range 0 (count rows))]
       (tcp-write conn (buf-to-binary
                         (mariadb-packet (+ start (count columns) 2 index)
                                         (mariadb-wire-row (get rows index) columns)))))
     (tcp-write conn (buf-to-binary
                       (mariadb-packet (+ start (count columns) 2 (count rows))
-                                      (buf-concat [(buf-u8 254) (buf-u8 0)
-                                                   (buf-u8 0) (buf-u8 2)
-                                                   (buf-u8 0)])))))
+                                      (mariadb-wire-eof)))))
 )
 
 (defn mariadb-wire-binary-result [conn sequence rows]
@@ -549,9 +581,72 @@
                       (mariadb-packet (+ start (count columns) 2 (count rows))
                                       (mariadb-wire-eof))))))
 
+;; Connection libraries issue a small, predictable set of read-only probes
+;; before the first application statement.  Keep this a whole-statement
+;; whitelist: setup traffic must never turn an arbitrary SET or extra
+;; statement into a successful no-op.
+(defn mariadb-wire-setup-query [query]
+  (let [raw (str_trim query)
+        without-terminal (if (str_ends_with raw ";")
+                           (str_trim (str-slice raw 0 (- (count raw) 1)))
+                           raw)]
+    (if (str-includes without-terminal ";")
+      nil
+      (let [sql (sql-normalize query)]
+       (if (regex_match_i sql
+                       "^SET\\s+NAMES\\s+('utf8mb4'|'utf8'|utf8mb4|utf8)(\\s+COLLATE\\s+('utf8mb4_general_ci'|'utf8mb4_unicode_ci'|'utf8_general_ci'|utf8mb4_general_ci|utf8mb4_unicode_ci|utf8_general_ci))?$")
+      {"kind" "ok"}
+      (if (regex_match_i sql
+                         "^SET\\s+character_set_server\\s*=\\s*('utf8mb4'|'utf8'|utf8mb4|utf8)$")
+        {"kind" "ok"}
+      (if (regex_match_i sql
+                         "^SET\\s+(collation_connection|collation_server)\\s*=\\s*('utf8_unicode_ci'|'utf8mb4_unicode_ci'|utf8_unicode_ci|utf8mb4_unicode_ci)$")
+        {"kind" "ok"}
+      (if (regex_match_i sql
+                         "^SET\\s+autocommit\\s*=\\s*(1|ON)$")
+        {"kind" "ok"}
+        (if (regex_match_i sql "^SET\\s+autocommit\\s*=\\s*0$")
+          (throw "SET_AUTOCOMMIT_0_UNSUPPORTED")
+          (if (regex_match_i sql "^SELECT\\s+1$")
+            {"kind" "rows" "rows" [{"1" 1}]}
+            (if (regex_match_i sql "^SELECT\\s+@@version$")
+              {"kind" "rows" "rows" [{"@@version" "5.7.0-afj-db95-0.1"}]}
+              (if (regex_match_i sql
+                                 "^SELECT\\s+@@version_comment(\\s+LIMIT\\s+1)?$")
+                {"kind" "rows" "rows" [{"@@version_comment" "afj-db95"}]}
+                (if (regex_match_i sql "^SELECT\\s+@@(session\\.)?max_allowed_packet$")
+                  {"kind" "rows" "rows" [{"@@max_allowed_packet" 16777216}]}
+                  (if (regex_match_i sql "^SELECT\\s+@@(session\\.)?sql_mode$")
+                    {"kind" "rows" "rows" [{"@@sql_mode" ""}]}
+                    (if (regex_match_i sql "^SELECT\\s+@@(session\\.)?(tx_isolation|transaction_isolation)$")
+                      {"kind" "rows" "rows" [{"@@tx_isolation" "REPEATABLE-READ"}]}
+                      (if (regex_match_i sql "^SELECT\\s+@@(session\\.)?character_set_(client|connection|results)$")
+                        {"kind" "rows" "rows" [{"@@character_set_client" "utf8mb4"}]}
+                  (if (regex_match_i sql "^SELECT\\s+VERSION\(\)$")
+                    {"kind" "rows" "rows" [{"VERSION()" "5.7.0-afj-db95-0.1"}]}
+                    nil)))))))))))))))))
+
 (defn mariadb-wire-query [conn query binary?]
   (try
-    (let [ast (parse-sql query)]
+    (let [setup (mariadb-wire-setup-query query)
+          session (get (deref mariadb-wire-sessions) conn)
+          setup-last (and session (get session "setup-last"))]
+      (if (not (nil? setup))
+        (do
+          (swap! mariadb-wire-sessions assoc conn
+                 (assoc session "setup-last" true))
+          (if (= (get setup "kind") "rows")
+            (mariadb-wire-result conn 1 (get setup "rows"))
+            (tcp-write conn (buf-to-binary
+                              (mariadb-packet 1 (mariadb-ok-payload 0 0))))))
+        (do
+          (if (and setup-last
+                   (regex_match_i (sql-normalize query) "^DELETE\\s+"))
+            (throw "TRAILING_STATEMENT_UNSUPPORTED")
+            nil)
+          (swap! mariadb-wire-sessions assoc conn
+                 (assoc session "setup-last" false))
+        (let [ast (parse-sql query)]
       (if (and (= (get ast "type") "transaction")
                (or (= (get ast "op") "BEGIN")
                    (= (get ast "op") "ROLLBACK")
@@ -614,7 +709,7 @@
                                     (mariadb-ok-payload affected 0)))))
               (if binary?
                 (mariadb-wire-binary-result conn 1 rows)
-                (mariadb-wire-result conn 1 rows)))))))
+                (mariadb-wire-result conn 1 rows))))))))))
     (catch [error]
       (tcp-write conn (buf-to-binary
                         (mariadb-packet 1
@@ -658,6 +753,9 @@
                           (get login "auth-response-length")))
             (tcp-write conn (buf-to-binary (mariadb-packet 2 (mariadb-ok-payload 0 0)))))))))
         (let [command (buf-read-u8 payload 0)]
+        (if (= command 14)
+          (tcp-write conn (buf-to-binary
+                            (mariadb-packet 1 (mariadb-ok-payload 0 0))))
         (if (= command 3)
           (mariadb-wire-query conn
                               (mariadb-read-str payload 1 (- (buf-len payload) 1))
@@ -680,7 +778,7 @@
                 (tcp-write conn (buf-to-binary
                                   (mariadb-packet 1
                                                   (mariadb-error-payload 1047
-                                                                         "UNSUPPORTED_COMMAND"))))))))))))
+                                                                         "UNSUPPORTED_COMMAND")))))))))))))
 
 (defn mariadb-wire-drain [conn bytes]
   (if (mariadb-packet-complete? bytes)

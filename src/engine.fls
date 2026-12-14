@@ -892,8 +892,39 @@
 
 (defn engine-column-declared? [table column]
   (let [declared (engine-declared-columns table)]
-    (or (= (count declared) 0)
-        (contains? declared column))))
+    (if (> (count declared) 0)
+      (contains? declared column)
+      true)))
+
+(defn engine-select-column-declared? [table column]
+  (let [declared (engine-declared-columns table)]
+    (if (> (count declared) 0)
+      (or (contains? declared column)
+          (first (filter (fn [row] (has-key? row column))
+                         (get table "rows"))))
+      (first (filter (fn [row] (has-key? row column))
+                     (get table "rows"))))))
+
+(defn engine-validate-projection-reference [reference table join]
+  (let [reference (str-trim (str-replace-in reference "," ""))]
+   (if (or (str-includes reference "(")
+           (str-includes reference ")"))
+    (throw (str "unknown column: " reference))
+    (let [operator (if (str-includes reference "+") "+"
+                    (if (str-includes reference "-") "-"
+                      (if (str-includes reference "*") "*" nil)))]
+      (if (nil? operator)
+        (engine-validate-column-reference reference table join)
+        (let [parts (regex_split reference (str "\\" operator))]
+          (if (not (= (count parts) 2))
+            (throw (str "unknown column: " reference))
+            (do
+              (engine-validate-column-reference (str_trim (first parts)) table join)
+              (if (regex_match (str_trim (last parts)) "^[0-9]+$")
+                true
+                (engine-validate-column-reference
+                  (str_trim (last parts)) table join))
+              (throw (str "unsupported projection expression: " reference))))))))))
 
 (defn engine-validate-column-reference [reference base-table join]
   (let [parts (regex_split reference "\\.")
@@ -911,7 +942,7 @@
                             (= qualifier (get join "table-alias")))]
     (if (and (or (= (count (engine-declared-columns base-table)) 0)
                  valid-qualifier)
-             (engine-column-declared? target column))
+             (engine-select-column-declared? target column))
       true
       (throw (str "unknown column: " reference)))))
 
@@ -921,7 +952,7 @@
     (if (or (nil? columns) (= columns ["*"])) nil
       (doseq [column columns]
         (if (string? column)
-          (engine-validate-column-reference column table join)
+          (engine-validate-projection-reference column table join)
           (do
             (engine-validate-column-reference (get column "left") table join)
             (engine-validate-column-reference (get column "right") table join)))))
@@ -949,14 +980,18 @@
     true))
 
 (defn engine-validate-write-column-list [columns table]
-  (if (= (count columns) 0)
+  (if (= (count (engine-declared-columns table)) 0)
+    true
+    (if (= (count columns) 0)
     true
     (if (engine-validate-column-reference (first columns) table nil)
       (engine-validate-write-column-list (rest columns) table)
-      false)))
+      false))))
 
 (defn engine-validate-write-columns [ast table]
-  (let [where (get ast "where")]
+  (if (= (count (engine-declared-columns table)) 0)
+    true
+    (let [where (get ast "where")]
     (if (nil? where)
       (engine-validate-write-column-list (keys (get ast "changes" {})) table)
       (if (has-key? where "and")
@@ -970,7 +1005,7 @@
               (get where "column") table nil)
           (engine-validate-write-column-list
             (keys (get ast "changes" {})) table)
-          false)))))
+          false))))))
 
 (defn engine-qualify-row [row alias]
   (if (nil? alias)
@@ -1490,7 +1525,10 @@
 
 (defn execute-select [ast]
   (let [table (engine-table (get ast "table"))
-        _validated (engine-validate-select-columns ast table)
+        _validated (if (or (has-key? ast "columns")
+                           (has-key? ast "aggregate"))
+                     (engine-validate-select-columns ast table)
+                     true)
         where (get ast "where")
         index-key (if (nil? where)
                     nil

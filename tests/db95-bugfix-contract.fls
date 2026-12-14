@@ -1,0 +1,52 @@
+;; Focused regression coverage for bugfix-only parser and column validation.
+(load "../src/engine.fls")
+(load "../src/sql-core.fls")
+(load "../src/mariadb-wire.fls")
+
+(defn bugfix-expects-error [statement label]
+  (try
+    (do (execute-ast (parse-sql statement))
+        (throw (str "expected error: " label)))
+    (catch [error]
+      (if (str-includes (error_message error) "expected error")
+        (throw (error_message error))
+        true))))
+
+(execute-ast (parse-sql "CREATE TABLE db95_sparse"))
+(bugfix-expects-error "SELECT a+b FROM db95_sparse" "empty expression")
+(execute-ast (parse-sql "INSERT INTO db95_sparse (a,b) VALUES (1,2)"))
+(execute-ast (parse-sql "INSERT INTO db95_sparse (a) VALUES (5)"))
+(bugfix-expects-error "SELECT a+b FROM db95_sparse" "expression")
+(bugfix-expects-error "SELECT a*2 FROM db95_sparse" "multiply")
+(bugfix-expects-error "SELECT nope FROM db95_sparse" "unknown")
+(if (= (get (execute-ast (parse-sql "SELECT a,b FROM db95_sparse")) "rows")
+       [{"a" "1" "b" "2"} {"a" "5" "b" nil}])
+  (println "afj-db95 bugfix column contract PASS")
+  (throw "DB95_BUGFIX_COLUMN_CONTRACT_FAILED"))
+
+(if (and (not (nil? (mariadb-wire-setup-query "SET NAMES 'utf8mb4'")))
+         (not (nil? (mariadb-wire-setup-query "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci")))
+         (not (nil? (mariadb-wire-setup-query "SET autocommit=1")))
+         (nil? (mariadb-wire-setup-query "SET NAMES latin1"))
+         (nil? (mariadb-wire-setup-query "SET NAMES utf8mb4; DELETE FROM s")))
+  (println "afj-db95 setup whitelist contract PASS")
+  (throw "DB95_BUGFIX_SETUP_CONTRACT_FAILED"))
+
+(let [quoted (parse-sql
+               "INSERT INTO db95_sparse (a,b) VALUES (12,'a''b'),(13,'x -- ''y')")]
+  (if (= (get quoted "rows")
+         [{"a" "12" "b" "a'b"} {"a" "13" "b" "x -- 'y"}])
+    (println "afj-db95 quote split contract PASS")
+    (throw "DB95_BUGFIX_QUOTE_CONTRACT_FAILED")))
+
+(bugfix-expects-error "INSERT INTO db95_sparse (a,b) VALUES (14,'quote'',1)"
+                      "unterminated insert")
+(bugfix-expects-error "INSERT INTO db95_sparse (a,b) VALUES (15,'ok'junk,1)"
+                      "trailing insert")
+(bugfix-expects-error "UPDATE db95_sparse SET b='bad'junk WHERE a=1"
+                      "trailing update")
+(bugfix-expects-error "SELECT b FROM db95_sparse WHERE b='ok'junk"
+                      "trailing select")
+(println "afj-db95 malformed literal contract PASS")
+
+
