@@ -389,13 +389,26 @@
     (afj-tcp-wal-append-sync commit true)
     true))
 (define afj-native-record-asts-original afj-tcp-record-asts)
+(define afj-native-multipart-write-requested (atom false))
+(define afj-native-multipart-tx (atom nil))
 (defn afj-tcp-record-asts [asts]
   (let [body (json_str {"version" 1 "asts" asts})]
-    (if (and (= (env-get "AFJ_DB_MULTIPART") "1")
+    (if (and (or (deref afj-native-multipart-write-requested)
+                 (= (env-get "AFJ_DB_MULTIPART") "1"))
              (or (= (env-get "AFJ_DB_MULTIPART_FORCE") "1")
+                 (deref afj-native-multipart-write-requested)
                  (> (bytes-count body) afj-tcp-wal-record-limit)))
-      (afj-native-record-multipart (uuid_short) body)
+      (afj-native-record-multipart (or (deref afj-native-multipart-tx) (uuid_short)) body)
       (apply afj-native-record-asts-original [asts]))))
+(defn afj-tcp-commit-asts-multipart [asts tx]
+  (with-atom-lock afj-native-operation-guard
+    (fn []
+      (if (deref afj-native-recovery-required) (throw "DB_RECOVERY_REQUIRED") nil)
+      (reset! afj-native-multipart-write-requested true)
+      (reset! afj-native-multipart-tx tx)
+      (try (apply afj-native-commit-unlocked [asts])
+        (finally (do (reset! afj-native-multipart-write-requested false)
+                     (reset! afj-native-multipart-tx nil)))))))
 (defn execute-ast [ast]
   (with-atom-lock afj-native-operation-guard
     (fn []
