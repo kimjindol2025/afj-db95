@@ -379,9 +379,11 @@
         parts (get events "parts")
         commit (get events "commit")
         total (get events "bytes")]
-    ;; Size is computed before the guard, index or WAL is touched.
-    (if (not (deref afj-native-wal-segment-active))
-      (afj-native-wal-enable-v2) nil)
+    ;; Size is computed before the guard, index or WAL is touched.  Multipart
+    ;; records require the V2 marker even when rotation already activated the
+    ;; segment reader: older readers otherwise accept the V1 marker and skip
+    ;; prepare-part records silently.
+    (afj-native-wal-enable-v2)
     (if (> (+ (file_size (afj-native-wal-active-path)) total)
            afj-native-wal-segment-limit)
       (afj-native-wal-rotate) nil)
