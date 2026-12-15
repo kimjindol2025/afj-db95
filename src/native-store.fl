@@ -32,6 +32,105 @@
                     (+ index 1)))
                 (+ index 1)))))))
     start (drop start lines)))
+
+;; item:84 phase one: WAL-only segmentation.  The legacy path remains the
+;; default until the next transaction would cross the configured threshold.
+;; Checkpoint pages are deliberately not consulted in segment mode.
+(define afj-native-wal-segment-limit
+  (let [raw (env-get "AFJ_DB_WAL_SEGMENT_THRESHOLD")
+        value (if (nil? raw) 50331648 (str-to-num raw))]
+    (if (and (number? value) (> value 0) (<= value 50331648)) value
+      (throw "AFJ_DB_WAL_SEGMENT_THRESHOLD_INVALID"))))
+(define afj-native-wal-segment-active (atom false))
+(define afj-native-wal-segment-number (atom 1))
+(define afj-native-wal-segment-index (atom []))
+(define afj-native-wal-segment-prepared (atom {}))
+(define afj-native-wal-guard "AFJ_WAL_SEGMENT_GUARD\n")
+(define afj-native-recover-legacy afj-tcp-recover)
+(define afj-native-write-catalog-pages-original afj-tcp-write-catalog-pages)
+
+(defn afj-native-segment-index-path [] (str afj-tcp-wal ".index"))
+(defn afj-native-segment-path [number]
+  (str afj-tcp-wal "." (if (< number 10) "00000"
+                         (if (< number 100) "0000"
+                           (if (< number 1000) "000"
+                             (if (< number 10000) "00" "")))) number))
+(defn afj-native-segment-sync-file [path]
+  (let [fd (fd-open-with-parent path "r")]
+    (try (do (fd-fsync fd) (fd-sync-parent fd))
+      (finally (fd-close fd)))))
+(defn afj-native-segment-publish-index [entries]
+  (let [index (afj-native-segment-index-path)
+        temporary (str index ".tmp")]
+    (file_write temporary (json_str entries))
+    (afj-native-segment-sync-file temporary)
+    (if (_fl_file_rename temporary index) nil
+      (throw "WAL_SEGMENT_INDEX_RENAME"))
+    (afj-native-segment-sync-file index)
+    entries))
+(defn afj-native-wal-fault [point]
+  (if (= (env-get "AFJ_DB_WAL_SEGMENT_FAULT") point)
+    (throw (str "WAL_SEGMENT_FAULT_" point)) nil))
+(defn afj-native-segment-index-read []
+  (if (not (file_exists (afj-native-segment-index-path))) (throw "WAL_SEGMENT_INDEX_MISSING")
+    (let [value (json-parse (file_read (afj-native-segment-index-path)))]
+      (if (vector? value) value (throw "WAL_SEGMENT_INDEX_CORRUPT")))))
+(defn afj-native-segment-file-replay [path prepared final?]
+  (if (not (file_exists path)) (throw "WAL_SEGMENT_CORRUPT")
+    (let [raw (file_read path)
+          lines (filter (fn [line] (not (= (str_trim line) "")))
+                        (str_lines raw))]
+      (afj-tcp-recover-lines lines 0 prepared (str_ends_with raw "\n")))))
+(defn afj-native-segment-recover []
+  (let [legacy (str afj-tcp-wal ".legacy")
+        entries (afj-native-segment-index-read)
+        prepared (atom {})]
+    (if (not (file_exists legacy)) (throw "WAL_SEGMENT_LEGACY_MISSING") nil)
+    (reduce (fn [expected entry]
+              (if (= (get entry "number") expected) (+ expected 1)
+                (throw "WAL_SEGMENT_INDEX_GAP"))) 1 entries)
+    (afj-native-segment-file-replay legacy prepared false)
+    (doseq [entry entries]
+      (let [number (get entry "number")
+            path (afj-native-segment-path number)]
+        (if (or (nil? number) (not (= (file_size path) (get entry "size")))
+                (not (= (sha256 (file_read path)) (get entry "sha256"))))
+          (throw "WAL_SEGMENT_CORRUPT") nil)
+        (afj-native-segment-file-replay path prepared false)))
+    (let [active-number (+ (count entries) 1)
+          active (afj-native-segment-path active-number)]
+      (if (file_exists (afj-native-segment-path (+ active-number 1)))
+        (throw "WAL_SEGMENT_EXTRA_FILE") nil)
+      (if (file_exists active)
+        (afj-native-segment-file-replay active prepared true) nil)
+      (reset! afj-native-wal-segment-number active-number)
+      (reset! afj-native-wal-segment-index entries)
+      (reset! afj-native-wal-segment-prepared prepared)
+      true)))
+(defn afj-tcp-write-catalog-pages []
+  (if (and (deref afj-native-wal-segment-active)
+           (or (= afj-db-mode "production")
+               (not (nil? (env-get "AFJ_DB_CATALOG_PAGES"))))
+           ) true
+    (apply afj-native-write-catalog-pages-original [])))
+(defn afj-native-segment-reset-state []
+  (reset! engine-catalog {})
+  (reset! engine-indexes {})
+  (reset! engine-databases {})
+  (reset! afj-tcp-commit-revision 0)
+  (reset! afj-tcp-table-revisions {})
+  (reset! afj-tcp-schema-revisions {})
+  (reset! afj-tcp-row-versions {})
+  true)
+(defn afj-tcp-recover []
+  (if (and (file_exists afj-tcp-wal)
+           (= (file_read afj-tcp-wal) afj-native-wal-guard))
+    (do
+      (afj-native-segment-reset-state)
+      (afj-native-segment-recover)
+      (reset! afj-native-wal-segment-active true)
+      (afj-tcp-rebuild-all-indexes))
+    (afj-native-recover-legacy)))
 (afj-tcp-recover)
 
 ;; Catalog validation, publication and WAL commit share one database boundary.
@@ -77,8 +176,9 @@
 (defn afj-native-wal-check-boundary []
   (if (deref afj-native-wal-boundary-checked) nil
     (do
-      (if (file_exists afj-tcp-wal)
-        (let [raw (afj-native-wal-raw afj-tcp-wal)
+      (let [path (afj-native-wal-active-path)]
+       (if (file_exists path)
+        (let [raw (afj-native-wal-raw path)
               size (bytes-count raw)]
           (if (and (> size 0) (not (= (bytes-slice raw (- size 1) size) "\n")))
             (let [boundary (loop [offset size]
@@ -89,21 +189,101 @@
                   complete (try (not (nil? (json-parse tail)))
                              (catch [error] false))]
               (afj-native-wal-backup raw)
-              (let [fd (fd_open afj-tcp-wal "a")]
+              (let [fd (fd_open path "a")]
                 (try
                   (do
                     (if complete (fd-write-bytes fd "\n")
                       (fd-truncate fd boundary))
                     (fd-fsync fd))
-                  (finally (fd_close fd))))) nil)) nil)
+                  (finally (fd_close fd))))) nil)) nil))
       (reset! afj-native-wal-boundary-checked true))))
+(defn afj-native-wal-segment-transition []
+  (if (deref afj-native-wal-segment-active) true
+    (let [raw (if (file_exists afj-tcp-wal) (file_read afj-tcp-wal) "")
+          raw-hash (sha256 raw)
+          legacy (str afj-tcp-wal ".legacy")
+          legacy-temp (str legacy ".tmp." raw-hash)
+          index (afj-native-segment-index-path)
+          _guarded? (= raw afj-native-wal-guard)]
+      (if _guarded? (throw "WAL_SEGMENT_GUARD_PRESENT")
+        (do
+          ;; A prior crash may have left a short legacy copy. Always publish
+          ;; the complete source through a temporary file; never append to or
+          ;; trust the old destination. The guard path above never writes it.
+          (file_write legacy-temp raw)
+          (afj-native-segment-sync-file legacy-temp)
+          (if (and (= (file_size legacy-temp) (bytes-count raw))
+                   (= (sha256 (file_read legacy-temp)) raw-hash)) nil
+            (throw "WAL_SEGMENT_LEGACY_COPY"))
+          (if (_fl_file_rename legacy-temp legacy) nil
+            (throw "WAL_SEGMENT_LEGACY_RENAME"))
+          (afj-native-segment-sync-file legacy)))
+      (afj-native-wal-fault "legacy-copy")
+      (afj-native-segment-publish-index [])
+      (afj-native-wal-fault "index-published")
+      (let [guard-temp (str afj-tcp-wal ".guard.tmp")]
+        (file_write guard-temp afj-native-wal-guard)
+        (afj-native-segment-sync-file guard-temp)
+        (if (_fl_file_rename guard-temp afj-tcp-wal) nil
+          (throw "WAL_SEGMENT_GUARD_RENAME"))
+        (afj-native-segment-sync-file afj-tcp-wal))
+      (afj-native-wal-fault "guard-published")
+      (let [number 1 path (afj-native-segment-path number)
+            fd (fd-create path)]
+        (try (do (fd-fsync fd) (fd-sync-parent fd))
+          (finally (fd-close fd))))
+      (reset! afj-native-wal-segment-number 1)
+      (reset! afj-native-wal-segment-index [])
+      (reset! afj-native-wal-segment-active true)
+      true)))
+(defn afj-native-wal-active-path []
+  (if (deref afj-native-wal-segment-active)
+    (afj-native-segment-path (deref afj-native-wal-segment-number))
+    afj-tcp-wal))
+(defn afj-native-wal-ensure-active []
+  (let [path (afj-native-wal-active-path)]
+    (if (file_exists path) true
+      (let [fd (fd-create path)]
+        (try (do (fd-fsync fd) (fd-sync-parent fd))
+          (finally (fd-close fd)))))))
+(defn afj-native-wal-maybe-transition [encoded]
+  (if (deref afj-native-wal-segment-active) nil
+    (let [size (if (file_exists afj-tcp-wal) (file_size afj-tcp-wal) 0)
+          ;; Reserve space for the matching commit record, whose size is
+          ;; bounded by the existing one-megabyte record limit.
+          projected (+ size (count encoded) afj-tcp-wal-record-limit)]
+      (if (> projected afj-native-wal-segment-limit)
+        (afj-native-wal-segment-transition) nil))))
+(defn afj-native-wal-rotate []
+  (let [number (deref afj-native-wal-segment-number)
+        path (afj-native-segment-path number)
+        entries (conj (deref afj-native-wal-segment-index)
+                      {"number" number "size" (file_size path)
+                       "sha256" (sha256 (file_read path))})]
+    (afj-native-segment-publish-index entries)
+    (afj-native-wal-fault "rotate-index")
+    (let [next (+ number 1) next-path (afj-native-segment-path next)
+          fd (fd-create next-path)]
+      (try (do (fd-fsync fd) (fd-sync-parent fd))
+        (finally (fd-close fd))))
+    (reset! afj-native-wal-segment-number (+ number 1))
+    (reset! afj-native-wal-segment-index entries)
+    true))
 (defn afj-tcp-wal-append-sync [event sync?]
   (reset! afj-native-wal-phase (get event "type"))
   (afj-native-wal-check-boundary)
   (let [encoded (json_str event)]
     (if (> (count encoded) afj-tcp-wal-record-limit)
       (throw "WAL_RECORD_TOO_LARGE") nil)
-    (let [fd (fd_open afj-tcp-wal "a")]
+    (afj-native-wal-maybe-transition encoded)
+    (if (deref afj-native-wal-segment-active) (afj-native-wal-ensure-active) nil)
+    (if (and (deref afj-native-wal-segment-active)
+             (= (get event "type") "prepare")
+             (> (+ (file_size (afj-native-wal-active-path))
+                   (count encoded) afj-tcp-wal-record-limit)
+                afj-native-wal-segment-limit))
+      (afj-native-wal-rotate) nil)
+    (let [fd (fd_open (afj-native-wal-active-path) "a")]
       (try
         (do
           (fd_write fd (str encoded "\n"))
