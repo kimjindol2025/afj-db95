@@ -4,11 +4,22 @@
 (load "../src/tcp-server.fls")
 ;; The bundled recursive WAL reader can restart replay after enough records.
 ;; Keep db95's validation and replay functions while walking records iteratively.
-(defn afj-tcp-recover-lines [lines start prepared final-newline]
+(defn afj-native-multipart-body [part-state commit]
+  (let [count-value (get commit "count")
+        indexes (range 0 count-value)
+        pieces (map (fn [index]
+                      (let [piece (get part-state index)]
+                        (if (nil? piece) (throw "WAL_CORRUPT") (get piece "piece")))) indexes)
+        body (str_join pieces "")]
+    (if (or (not (= (count pieces) count-value))
+            (not (= (bytes-count body) (get commit "length")))
+            (not (= (sha256 body) (get commit "checksum"))))
+      (throw "WAL_CORRUPT") body)))
+(defn afj-tcp-recover-lines [lines start prepared parts final-newline]
   (reduce
     (fn [index line]
       (let [last-line (= index (- (count lines) 1))
-            event (if (> (count line) afj-tcp-wal-record-limit)
+            event (if (> (bytes-count (str line "\n")) afj-tcp-wal-record-limit)
                     (throw "WAL_RECORD_TOO_LARGE")
                     (if last-line
                       (try (json-parse line) (catch [error] nil))
@@ -17,20 +28,43 @@
           (if (and last-line (not final-newline))
             (+ index 1) (throw "WAL_CORRUPT"))
           (let [tx (get event "tx")]
-            (if (= (get event "type") "prepare")
+            (if (= (get event "type") "prepare-part")
+              (let [idx (get event "idx")
+                    total (get event "count")
+                    piece (get event "piece")
+                    checksum (get event "checksum")
+                    prior (get (deref parts) tx)
+                    next-index (if (nil? prior) 0 (get prior "next"))]
+                (if (or (not (number? idx)) (not (number? total))
+                        (not (= idx next-index))
+                        (not (= (sha256 piece) checksum)))
+                  (swap! parts assoc tx (assoc (if (nil? prior) {} prior) "invalid" true))
+                  (swap! parts assoc tx
+                         (assoc (if (nil? prior) {"pieces" {} "next" 0 "count" total} prior)
+                                "pieces" (assoc (get (if (nil? prior) {"pieces" {}} prior) "pieces") idx event)
+                                "next" (+ idx 1))))
+                (+ index 1))
+              (if (= (get event "type") "prepare")
               (let [saved (swap! prepared assoc tx event)]
                 (+ index 1))
               (if (= (get event "type") "commit")
-                (let [pending (get (deref prepared) tx)
-                      body (if (nil? pending) nil (get pending "body"))
+                (let [multipart (get (deref parts) tx)
+                      pending (get (deref prepared) tx)
+                      body (if (not (nil? multipart))
+                             (if (get multipart "invalid") (throw "WAL_CORRUPT")
+                               (json-parse (afj-native-multipart-body (get multipart "pieces") event)))
+                             (if (nil? pending) nil (get pending "body")))
                       valid (and (not (nil? body))
-                                 (afj-tcp-wal-record-valid? pending body)
-                                 (afj-tcp-wal-record-valid? event body))]
-                  (if valid
+                                 (if (not (nil? multipart)) true
+                                   (and (afj-tcp-wal-record-valid? pending body)
+                                        (afj-tcp-wal-record-valid? event body))))]
+                  (if (and (get event "multipart") (nil? multipart))
+                    (throw "WAL_CORRUPT")
+                    (if valid
                     (let [applied (afj-tcp-replay-commit-body body)]
                       (+ index 1))
-                    (+ index 1)))
-                (+ index 1)))))))
+                    (if (not (nil? multipart)) (throw "WAL_CORRUPT") (+ index 1)))))
+                (+ index 1))))))))
     start (drop start lines)))
 
 ;; item:84 phase one: WAL-only segmentation.  The legacy path remains the
@@ -46,6 +80,7 @@
 (define afj-native-wal-segment-index (atom []))
 (define afj-native-wal-segment-prepared (atom {}))
 (define afj-native-wal-guard "AFJ_WAL_SEGMENT_GUARD\n")
+(define afj-native-wal-guard-v2 "AFJ_WAL_SEGMENT_GUARD_V2\n")
 (define afj-native-recover-legacy afj-tcp-recover)
 (define afj-native-write-catalog-pages-original afj-tcp-write-catalog-pages)
 
@@ -75,34 +110,35 @@
   (if (not (file_exists (afj-native-segment-index-path))) (throw "WAL_SEGMENT_INDEX_MISSING")
     (let [value (json-parse (file_read (afj-native-segment-index-path)))]
       (if (vector? value) value (throw "WAL_SEGMENT_INDEX_CORRUPT")))))
-(defn afj-native-segment-file-replay [path prepared final?]
+(defn afj-native-segment-file-replay [path prepared parts final?]
   (if (not (file_exists path)) (throw "WAL_SEGMENT_CORRUPT")
     (let [raw (file_read path)
           lines (filter (fn [line] (not (= (str_trim line) "")))
                         (str_lines raw))]
-      (afj-tcp-recover-lines lines 0 prepared (str_ends_with raw "\n")))))
+      (afj-tcp-recover-lines lines 0 prepared parts (str_ends_with raw "\n")))))
 (defn afj-native-segment-recover []
   (let [legacy (str afj-tcp-wal ".legacy")
         entries (afj-native-segment-index-read)
-        prepared (atom {})]
+        prepared (atom {})
+        parts (atom {})]
     (if (not (file_exists legacy)) (throw "WAL_SEGMENT_LEGACY_MISSING") nil)
     (reduce (fn [expected entry]
               (if (= (get entry "number") expected) (+ expected 1)
                 (throw "WAL_SEGMENT_INDEX_GAP"))) 1 entries)
-    (afj-native-segment-file-replay legacy prepared false)
+    (afj-native-segment-file-replay legacy prepared parts false)
     (doseq [entry entries]
       (let [number (get entry "number")
             path (afj-native-segment-path number)]
         (if (or (nil? number) (not (= (file_size path) (get entry "size")))
                 (not (= (sha256 (file_read path)) (get entry "sha256"))))
           (throw "WAL_SEGMENT_CORRUPT") nil)
-        (afj-native-segment-file-replay path prepared false)))
+        (afj-native-segment-file-replay path prepared parts false)))
     (let [active-number (+ (count entries) 1)
           active (afj-native-segment-path active-number)]
       (if (file_exists (afj-native-segment-path (+ active-number 1)))
         (throw "WAL_SEGMENT_EXTRA_FILE") nil)
       (if (file_exists active)
-        (afj-native-segment-file-replay active prepared true) nil)
+        (afj-native-segment-file-replay active prepared parts true) nil)
       (reset! afj-native-wal-segment-number active-number)
       (reset! afj-native-wal-segment-index entries)
       (reset! afj-native-wal-segment-prepared prepared)
@@ -124,7 +160,8 @@
   true)
 (defn afj-tcp-recover []
   (if (and (file_exists afj-tcp-wal)
-           (= (file_read afj-tcp-wal) afj-native-wal-guard))
+           (or (= (file_read afj-tcp-wal) afj-native-wal-guard)
+               (= (file_read afj-tcp-wal) afj-native-wal-guard-v2)))
     (do
       (afj-native-segment-reset-state)
       (afj-native-segment-recover)
@@ -204,7 +241,8 @@
           legacy (str afj-tcp-wal ".legacy")
           legacy-temp (str legacy ".tmp." raw-hash)
           index (afj-native-segment-index-path)
-          _guarded? (= raw afj-native-wal-guard)]
+          _guarded? (or (= raw afj-native-wal-guard)
+                        (= raw afj-native-wal-guard-v2))]
       (if _guarded? (throw "WAL_SEGMENT_GUARD_PRESENT")
         (do
           ;; A prior crash may have left a short legacy copy. Always publish
@@ -236,6 +274,17 @@
       (reset! afj-native-wal-segment-index [])
       (reset! afj-native-wal-segment-active true)
       true)))
+(defn afj-native-wal-enable-v2 []
+  (if (not (deref afj-native-wal-segment-active))
+    (afj-native-wal-segment-transition) nil)
+  (if (= (file_read afj-tcp-wal) afj-native-wal-guard-v2) true
+    (let [temporary (str afj-tcp-wal ".guard-v2.tmp")]
+      (file_write temporary afj-native-wal-guard-v2)
+      (afj-native-segment-sync-file temporary)
+      (if (_fl_file_rename temporary afj-tcp-wal) nil
+        (throw "WAL_SEGMENT_GUARD_V2_RENAME"))
+      (afj-native-segment-sync-file afj-tcp-wal)
+      true)))
 (defn afj-native-wal-active-path []
   (if (deref afj-native-wal-segment-active)
     (afj-native-segment-path (deref afj-native-wal-segment-number))
@@ -251,7 +300,7 @@
     (let [size (if (file_exists afj-tcp-wal) (file_size afj-tcp-wal) 0)
           ;; Reserve space for the matching commit record, whose size is
           ;; bounded by the existing one-megabyte record limit.
-          projected (+ size (count encoded) afj-tcp-wal-record-limit)]
+          projected (+ size (bytes-count (str encoded "\n")) afj-tcp-wal-record-limit)]
       (if (> projected afj-native-wal-segment-limit)
         (afj-native-wal-segment-transition) nil))))
 (defn afj-native-wal-rotate []
@@ -273,14 +322,14 @@
   (reset! afj-native-wal-phase (get event "type"))
   (afj-native-wal-check-boundary)
   (let [encoded (json_str event)]
-    (if (> (count encoded) afj-tcp-wal-record-limit)
+    (if (> (bytes-count (str encoded "\n")) afj-tcp-wal-record-limit)
       (throw "WAL_RECORD_TOO_LARGE") nil)
     (afj-native-wal-maybe-transition encoded)
     (if (deref afj-native-wal-segment-active) (afj-native-wal-ensure-active) nil)
     (if (and (deref afj-native-wal-segment-active)
              (= (get event "type") "prepare")
              (> (+ (file_size (afj-native-wal-active-path))
-                   (count encoded) afj-tcp-wal-record-limit)
+                   (bytes-count (str encoded "\n")) afj-tcp-wal-record-limit)
                 afj-native-wal-segment-limit))
       (afj-native-wal-rotate) nil)
     (let [fd (fd_open (afj-native-wal-active-path) "a")]
@@ -292,6 +341,56 @@
             (reset! afj-native-wal-phase "durable") nil)
           event)
         (finally (fd_close fd))))))
+(define afj-native-multipart-raw-limit 16777216)
+(define afj-native-multipart-total-limit 33554432)
+(define afj-native-multipart-piece-chars 100000)
+(defn afj-native-multipart-pieces [body index result]
+  (if (>= index (count body)) result
+    (let [end (if (> (+ index afj-native-multipart-piece-chars) (count body))
+                (count body) (+ index afj-native-multipart-piece-chars))]
+      (afj-native-multipart-pieces body end
+        (conj result (str-slice body index end))))))
+(defn afj-native-multipart-events [tx body]
+  (let [pieces (afj-native-multipart-pieces body 0 [])
+        total (count pieces)
+        part-events (map (fn [index]
+                           (let [piece (get pieces index)]
+                             {"type" "prepare-part" "tx" tx "idx" index
+                              "count" total "piece" piece
+                              "checksum" (sha256 piece)}))
+                         (range 0 total))
+        commit {"type" "commit" "tx" tx "multipart" true "count" total
+                "length" (bytes-count body) "checksum" (sha256 body)}
+        encoded-size (+ (reduce (fn [n event]
+                                  (+ n (bytes-count (str (json_str event) "\n"))))
+                                0 part-events)
+                       (bytes-count (str (json_str commit) "\n")))]
+    (if (or (> (bytes-count body) afj-native-multipart-raw-limit)
+            (> encoded-size afj-native-multipart-total-limit))
+      (throw "BLOG_BACKUP_TRANSACTION_TOO_LARGE")
+      {"parts" part-events "commit" commit "bytes" encoded-size})))
+(defn afj-native-record-multipart [tx body]
+  (let [events (afj-native-multipart-events tx body)
+        parts (get events "parts")
+        commit (get events "commit")
+        total (get events "bytes")]
+    ;; Size is computed before the guard, index or WAL is touched.
+    (if (not (deref afj-native-wal-segment-active))
+      (afj-native-wal-enable-v2) nil)
+    (if (> (+ (file_size (afj-native-wal-active-path)) total)
+           afj-native-wal-segment-limit)
+      (afj-native-wal-rotate) nil)
+    (doseq [event parts] (afj-tcp-wal-append-sync event false))
+    (afj-tcp-wal-append-sync commit true)
+    true))
+(define afj-native-record-asts-original afj-tcp-record-asts)
+(defn afj-tcp-record-asts [asts]
+  (let [body (json_str {"version" 1 "asts" asts})]
+    (if (and (= (env-get "AFJ_DB_MULTIPART") "1")
+             (or (= (env-get "AFJ_DB_MULTIPART_FORCE") "1")
+                 (> (bytes-count body) afj-tcp-wal-record-limit)))
+      (afj-native-record-multipart (uuid_short) body)
+      (apply afj-native-record-asts-original [asts]))))
 (defn execute-ast [ast]
   (with-atom-lock afj-native-operation-guard
     (fn []

@@ -374,7 +374,7 @@
 
 (defn afj-tcp-wal-append-sync [event sync?]
   (let [encoded (json_str event)]
-    (if (> (count encoded) afj-tcp-wal-record-limit)
+    (if (> (bytes-count (str encoded "\n")) afj-tcp-wal-record-limit)
       (throw "WAL_RECORD_TOO_LARGE")
       nil)
     (let [fd (fd_open afj-tcp-wal "a")]
@@ -617,7 +617,7 @@
     true
     (let [line (get lines index)
           last-line (= index (- (count lines) 1))
-          _size-check (if (> (count line) afj-tcp-wal-record-limit)
+          _size-check (if (> (bytes-count (str line "\n")) afj-tcp-wal-record-limit)
                         (throw "WAL_RECORD_TOO_LARGE")
                         true)
           event (if last-line
