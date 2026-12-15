@@ -15,34 +15,59 @@
 (defn sql-predicate-operator? [value]
   (or (= value "=") (sql-range-operator? value)))
 
-;; str-slice/str-index-of operate on character positions in this runtime.
-;; Jumping to the next quote avoids one FreeLang call per byte of a long
-;; literal; doubled single quotes are still retained as one SQL literal.
+(defn sql-trailing-empty-count [parts total]
+  (if (= (count parts) 0)
+    total
+    (if (= (first parts) "")
+      (sql-trailing-empty-count (rest parts) (+ total 1))
+      total)))
+
+(defn sql-valid-quote-following? [sql index]
+  (let [after (str-slice sql index (+ index 1))
+        tail (str-slice sql index)]
+    (or (= after "") (= after ",") (= after ")") (= after ";")
+        (= after " ") (= after "\t") (= after "\n") (= after "\r")
+        (= after "=") (= after "+") (= after "-") (= after "*")
+        (= after "<") (= after ">"))))
+
+(defn sql-quote-piece-at [pieces index offset base]
+  (if (>= index (count pieces))
+    (throw "UNTERMINATED_STRING_LITERAL")
+    (let [piece (get pieces index)
+          odd-trailing-slash (regex_match piece
+            "(^|[^\\\\])(\\\\\\\\)*\\\\$")]
+      (if odd-trailing-slash
+        (sql-quote-piece-at pieces (+ index 1) (+ offset (count piece) 1) base)
+        (+ base offset (count piece))))))
+
+(defn sql-quote-candidate-linear [sql index]
+  (if (>= index (count sql))
+    (throw "UNTERMINATED_STRING_LITERAL")
+    (let [character (str-slice sql index (+ index 1))]
+      (if (= character "\\")
+        (if (>= (+ index 1) (count sql))
+          (throw "UNTERMINATED_STRING_LITERAL")
+          (sql-quote-candidate-linear sql (+ index 2)))
+        (if (= character "'")
+          index
+          (sql-quote-candidate-linear sql (+ index 1)))))))
+
 (defn sql-quoted-end [sql index]
-  (let [tail (str-slice sql (+ index 1))
-        offset (str-index-of tail "'")]
-    (if (nil? offset)
+  ;; Split the suffix once. Each quote candidate is represented by one piece;
+  ;; regex checks only trailing slash parity, so no suffix is copied per quote.
+  (let [pieces (str_split (str-slice sql (+ index 1)) "'")]
+    (if (< (count pieces) 2)
       (throw "UNTERMINATED_STRING_LITERAL")
-      (let [quote (+ index 1 offset)]
+      (let [quote (sql-quote-piece-at pieces 0 0 (+ index 1))]
         (if (= (str-slice sql (+ quote 1) (+ quote 2)) "'")
           (if (= (str-slice sql (+ quote 2) (+ quote 3)) "'")
-            (let [after (str-slice sql (+ quote 3) (+ quote 4))]
-              (if (or (= after "") (= after ",") (= after ")")
-                      (= after ";") (= after " ") (= after "\t")
-                      (= after "\n") (= after "\r") (= after "=")
-                      (= after "+") (= after "-") (= after "*")
-                      (= after "<") (= after ">"))
-                (+ quote 2)
-                (throw "MALFORMED_STRING_LITERAL")))
+            (if (sql-valid-quote-following? sql (+ quote 3))
+              (+ quote 2)
+              (throw "MALFORMED_STRING_LITERAL"))
             (sql-quoted-end sql (+ quote 2)))
-          (let [after (str-slice sql (+ quote 1) (+ quote 2))]
-            (if (or (= after "") (= after ",") (= after ")")
-                    (= after ";") (= after " ") (= after "\t")
-                    (= after "\n") (= after "\r") (= after "=")
-                    (= after "+") (= after "-") (= after "*")
-                    (= after "<") (= after ">"))
-              quote
-              (throw "MALFORMED_STRING_LITERAL"))))))))
+          (if (sql-valid-quote-following? sql (+ quote 1))
+            quote
+            (throw "MALFORMED_STRING_LITERAL")))))))
 
 (defn sql-strip-comment-at [sql index quoted]
   (if (>= index (count sql))
@@ -151,6 +176,85 @@
   (str-replace-in
     (str-replace-in token "COUNT(" "") ")" ""))
 
+(defn sql-control-char [value]
+  (buf-read-str (buf-u8 value) 0 1))
+
+(defn sql-marker-used? [candidate used]
+  (if (= (count used) 0)
+    false
+    (if (= candidate (first used))
+      true
+      (sql-marker-used? candidate (rest used)))))
+
+(defn sql-pick-marker [text used candidates]
+  (if (= (count candidates) 0)
+    nil
+    (let [candidate (first candidates)]
+      (if (or (str-includes text candidate) (sql-marker-used? candidate used))
+        (sql-pick-marker text used (rest candidates))
+        candidate))))
+
+(defn sql-unescape-slow-at [text index parts]
+  (if (>= index (count text))
+    (str_join parts "")
+    (let [character (str-slice text index (+ index 1))]
+      (if (= character "'")
+        (if (= (str-slice text (+ index 1) (+ index 2)) "'")
+          (sql-unescape-slow-at text (+ index 2) (conj parts "'"))
+          (sql-unescape-slow-at text (+ index 1) (conj parts character)))
+        (if (= character "\\")
+          (if (>= (+ index 1) (count text))
+            (throw "UNTERMINATED_STRING_LITERAL")
+            (let [escaped (str-slice text (+ index 1) (+ index 2))
+                  value (if (= escaped "0") (sql-control-char 0)
+                          (if (= escaped "b") (sql-control-char 8)
+                            (if (= escaped "n") "\n"
+                              (if (= escaped "r") "\r"
+                                (if (= escaped "t") "\t"
+                                  (if (= escaped "Z") (sql-control-char 26)
+                                    (if (or (= escaped "\\") (= escaped "'")
+                                            (= escaped "\"")) escaped
+                                      (if (or (= escaped "%") (= escaped "_"))
+                                        (str "\\" escaped) escaped))))))))]
+              (sql-unescape-slow-at text (+ index 2) (conj parts value))))
+          (sql-unescape-slow-at text (+ index 1) (conj parts character)))))))
+
+(defn sql-unescape-literal [text]
+  (if (and (not (str-includes text "\\"))
+           (not (str-includes text "''")))
+    text
+    (let [candidates (map sql-control-char [1 2 3 4 5 6 7 11 12 14 15 16 17 18 19 20 21 22 23 24 25 27 28 29 30 31])
+          m1 (sql-pick-marker text [] candidates)
+          m2 (sql-pick-marker text [m1] candidates)]
+      (if (or (nil? m1) (nil? m2))
+        (sql-unescape-slow-at text 0 [])
+        (let [a (str-replace-in text "\\\\" m1)
+              b (str-replace-in a "\\'" m2)
+              c (str-replace-in b "''" m2)
+              d (str-replace-in c "\\\"" "\"")
+              e (str-replace-in d "\\0" (sql-control-char 0))
+              f (str-replace-in e "\\b" (sql-control-char 8))
+              g (str-replace-in f "\\n" "\n")
+              h (str-replace-in g "\\r" "\r")
+              i (str-replace-in h "\\t" "\t")
+              j (str-replace-in i "\\Z" (sql-control-char 26))]
+          (if (str-includes j "\\")
+            (sql-unescape-slow-at text 0 [])
+            (str-replace-in (str-replace-in j m1 "\\") m2 "'")))))))
+
+(defn sql-escape-literal [text]
+  ;; Every pass consumes only original input characters. Backslash is first,
+  ;; so later passes cannot reprocess the escapes they generate.
+  (let [a (str-replace-in text "\\" "\\\\")
+        b (str-replace-in a "'" "\\'")
+        c (str-replace-in b (sql-control-char 0) "\\0")
+        d (str-replace-in c (sql-control-char 8) "\\b")
+        e (str-replace-in d "\n" "\\n")
+        f (str-replace-in e "\r" "\\r")
+        g (str-replace-in f "\t" "\\t")
+        h (str-replace-in g (sql-control-char 26) "\\Z")]
+    (str "'" h "'")))
+
 (defn sql-value [token]
   (let [clean (sql-clean-token token)]
     (if (keyword? clean "TRUE")
@@ -162,8 +266,8 @@
         (if (and (>= (count clean) 2)
                  (= (str-slice clean 0 1) "'")
                  (= (str-slice clean (- (count clean) 1) (count clean)) "'"))
-          (str-replace-in
-            (str-slice clean 1 (- (count clean) 1)) "''" "'")
+          (sql-unescape-literal
+            (str-slice clean 1 (- (count clean) 1)))
           clean))))))
 
 (defn sql-row-from [columns values index row]

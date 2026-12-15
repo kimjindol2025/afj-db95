@@ -16,6 +16,7 @@
                (buf-u8 (bit-and (bit_shr value 16) 255))]))
 
 (load "../src/sha1.fls")
+(load "../src/sql-core.fls")
 
 (defn mariadb-read-u24le [bytes offset]
   (+ (buf-read-u8 bytes offset)
@@ -91,9 +92,9 @@
   (buf-concat [(buf-u8 0)
                (mariadb-lenenc-int affected)
                (mariadb-lenenc-int last-id)
-               ;; SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_NO_BACKSLASH_ESCAPES
+               ;; SERVER_STATUS_AUTOCOMMIT; backslash escapes are enabled.
                (buf-u8 2)
-               (buf-u8 2)
+               (buf-u8 0)
                (buf-u8 0)
                (buf-u8 0)]))
 
@@ -318,33 +319,10 @@
     "NULL"
     (if (number? value)
       (str value)
-      (str "'" (str-replace-in (str value) "'" "''") "'"))))
+      (sql-escape-literal (str value)))))
 
 (defn mariadb-wire-quoted-end [statement index]
-  (let [tail (str-slice statement (+ index 1))
-        offset (str-index-of tail "'")]
-    (if (nil? offset)
-      (throw "UNTERMINATED_STRING_LITERAL")
-      (let [quote (+ index 1 offset)]
-        (if (= (str-slice statement (+ quote 1) (+ quote 2)) "'")
-          (if (= (str-slice statement (+ quote 2) (+ quote 3)) "'")
-            (let [after (str-slice statement (+ quote 3) (+ quote 4))]
-              (if (or (= after "") (= after ",") (= after ")")
-                      (= after ";") (= after " ") (= after "\t")
-                      (= after "\n") (= after "\r") (= after "=")
-                      (= after "+") (= after "-") (= after "*")
-                      (= after "<") (= after ">"))
-                (+ quote 2)
-                (throw "MALFORMED_STRING_LITERAL")))
-            (mariadb-wire-quoted-end statement (+ quote 2)))
-          (let [after (str-slice statement (+ quote 1) (+ quote 2))]
-            (if (or (= after "") (= after ",") (= after ")")
-                    (= after ";") (= after " ") (= after "\t")
-                    (= after "\n") (= after "\r") (= after "=")
-                    (= after "+") (= after "-") (= after "*")
-                    (= after "<") (= after ">"))
-              quote
-              (throw "MALFORMED_STRING_LITERAL"))))))))
+  (sql-quoted-end statement index))
 
 (defn mariadb-wire-placeholder-count-at [statement index quoted total]
   (if (>= index (count statement))
