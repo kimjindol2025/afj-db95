@@ -755,7 +755,7 @@
         catalog (if fast-insert?
                   nil
                   (if local-table?
-                  (afj-tcp-copy (get (deref engine-catalog) table-name))
+                  (get (deref engine-catalog) table-name)
                   (deref engine-catalog)))
         indexes (if (or fast-insert? local-table?)
                   nil
