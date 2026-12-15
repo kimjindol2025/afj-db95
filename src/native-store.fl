@@ -34,9 +34,11 @@
                     piece (get event "piece")
                     checksum (get event "checksum")
                     prior (get (deref parts) tx)
-                    next-index (if (nil? prior) 0 (get prior "next"))]
+                    next-index (if (nil? prior) 0 (get prior "next"))
+                    prior-count (if (nil? prior) total (get prior "count"))]
                 (if (or (not (number? idx)) (not (number? total))
                         (not (= idx next-index))
+                        (not (= total prior-count))
                         (not (= (sha256 piece) checksum)))
                   (swap! parts assoc tx (assoc (if (nil? prior) {} prior) "invalid" true))
                   (swap! parts assoc tx
@@ -58,7 +60,10 @@
                                  (if (not (nil? multipart)) true
                                    (and (afj-tcp-wal-record-valid? pending body)
                                         (afj-tcp-wal-record-valid? event body))))]
-                  (if (and (get event "multipart") (nil? multipart))
+                  (if (and (get event "multipart")
+                           (or (nil? multipart)
+                               (not (= (get multipart "count") (get event "count")))
+                               (not (= (get multipart "next") (get event "count")))))
                     (throw "WAL_CORRUPT")
                     (if valid
                     (let [applied (afj-tcp-replay-commit-body body)]
