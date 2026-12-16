@@ -43,6 +43,11 @@ FreeLang 판정과 고정 Bash 호스트로 원본 CREATE·INSERT·SELECT 및 �
 
 외부 MariaDB 호환 corpus와 대규모 장애 주입은 공식 1.0 전 검증 과제로 남아 있습니다.
 
+## 알려진 제한
+
+- 한 번에 트랜잭션 하나만 열 수 있습니다. 열린 동안 다른 연결의 `BEGIN`과 쓰기는 `TRANSACTION_BUSY`로 거부됩니다.
+- `utf8mb3`(`utf8`) 연결에서는 이모지 같은 4바이트 문자가 대체 문자로 보입니다. 원문 보존에는 `utf8mb4` 연결이 필요합니다.
+
 ## 실행
 
 ```text

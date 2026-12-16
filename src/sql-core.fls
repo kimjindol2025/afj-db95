@@ -23,12 +23,12 @@
       total)))
 
 (defn sql-valid-quote-following? [sql index]
-  (let [after (str-slice sql index (+ index 1))
-        tail (str-slice sql index)]
+  (let [after (str-slice sql index (+ index 1))]
     (or (= after "") (= after ",") (= after ")") (= after ";")
         (= after " ") (= after "\t") (= after "\n") (= after "\r")
         (= after "=") (= after "+") (= after "-") (= after "*")
-        (= after "<") (= after ">"))))
+        (= after "<") (= after ">")
+        (and (= after "!") (= (str-slice sql (+ index 1) (+ index 2)) "=")))))
 
 (defn sql-quote-piece-at [pieces index offset base]
   (if (>= index (count pieces))
@@ -263,11 +263,13 @@
       false
       (if (keyword? clean "NULL")
         nil
-        (if (and (>= (count clean) 2)
-                 (= (str-slice clean 0 1) "'")
-                 (= (str-slice clean (- (count clean) 1) (count clean)) "'"))
-          (sql-unescape-literal
-            (str-slice clean 1 (- (count clean) 1)))
+        (if (and (>= (count clean) 2) (= (str-slice clean 0 1) "'"))
+          (let [end (- (count clean) 1)]
+            (if (and (str-includes clean "'!=") (not (= (sql-quoted-end clean 0) end)))
+              (throw "unsupported SQL value")
+              (if (= (str-slice clean end (count clean)) "'")
+                (sql-unescape-literal (str-slice clean 1 end))
+                clean)))
           clean))))))
 
 (defn sql-row-from [columns values index row]
@@ -290,6 +292,11 @@
 
 (defn sql-assignment [token]
   (let [parts (sql-split-delimited token "=")]
+    ;; Splitting on "=" can leave the "!" of a chained comparison
+    ;; attached to the preceding literal.
+    (if (and (> (count parts) 2) (str_ends_with (get parts 1) "'!"))
+      (throw "unsupported SQL value")
+      nil)
     (let [column (sql-clean-token (get parts 0))
           value (sql-value (get parts 1))]
       {"column" column "value" value})))

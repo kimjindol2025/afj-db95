@@ -88,12 +88,11 @@
                      (buf-u8 (bit-and (bit_shr value 16) 255))])
         (throw "MARIADB_LENENC_INT_TOO_LARGE")))))
 
-(defn mariadb-ok-payload [affected last-id]
+(defn mariadb-ok-payload [affected last-id status]
   (buf-concat [(buf-u8 0)
                (mariadb-lenenc-int affected)
                (mariadb-lenenc-int last-id)
-               ;; SERVER_STATUS_AUTOCOMMIT; backslash escapes are enabled.
-               (buf-u8 2)
+               (buf-u8 status)
                (buf-u8 0)
                (buf-u8 0)
                (buf-u8 0)]))
@@ -113,6 +112,31 @@
 (define mariadb-client-protocol-41 512)
 (define mariadb-client-found-rows 2)
 (define mariadb-server-capabilities 172545)
+
+(defn mariadb-wire-session [conn]
+  (get (deref mariadb-wire-sessions) conn))
+
+(defn mariadb-wire-status [conn]
+  (let [session (mariadb-wire-session conn)]
+    (+ (if (get session "autocommit" true) 2 0)
+       (if (get session "transaction-active") 1 0))))
+
+(defn mariadb-wire-tx-state [conn active]
+  (swap! mariadb-wire-sessions assoc conn
+         (assoc (mariadb-wire-session conn) "transaction-active" active)))
+
+(defn mariadb-wire-begin [conn]
+  (engine-catalog-begin-owner conn)
+  (mariadb-wire-tx-state conn true))
+
+(defn mariadb-wire-finish [conn commit?]
+  (if (get (mariadb-wire-session conn) "transaction-active")
+    (do
+      (if commit? (engine-catalog-commit-owner conn)
+        (engine-catalog-rollback-owner conn))
+      (mariadb-wire-tx-state conn false))
+    nil))
+
 (define mariadb-wire-root-password
   (let [configured (env-get "AFJ_DB_ROOT_PASSWORD")
         mode (env-or "AFJ_DB_MODE" "development")]
@@ -129,12 +153,15 @@
                              "transaction-active")))
                  (keys (deref mariadb-wire-sessions)))))
 
-(defn mariadb-wire-mutating? [ast]
+(defn mariadb-wire-ddl? [ast]
   (or (= (get ast "type") "create-table")
       (= (get ast "type") "create-database")
       (= (get ast "type") "alter-table")
       (= (get ast "type") "drop-table")
-      (= (get ast "type") "drop-database")
+      (= (get ast "type") "drop-database")))
+
+(defn mariadb-wire-mutating? [ast]
+  (or (mariadb-wire-ddl? ast)
       (= (get ast "type") "insert")
       (= (get ast "type") "update")
       (= (get ast "type") "delete")))
@@ -254,8 +281,9 @@
                (buf-u8 0) (buf-u8 0) (buf-u8 0)
                (buf-u8 0) (buf-u8 0)]))
 
-(defn mariadb-wire-eof []
-  (buf-concat [(buf-u8 254) (buf-u8 2) (buf-u8 2) (buf-u8 2) (buf-u8 0)]))
+(defn mariadb-wire-eof [conn]
+  (buf-concat [(buf-u8 254) (buf-u8 2) (buf-u8 2)
+               (buf-u8 (mariadb-wire-status conn)) (buf-u8 0)]))
 
 (defn mariadb-wire-value [value]
   (if (nil? value)
@@ -312,7 +340,7 @@
                                         (mariadb-wire-column ""))))
       (mariadb-wire-prepare-parameters conn start count (+ index 1)))
     (tcp-write conn (buf-to-binary
-                      (mariadb-packet (+ start count) (mariadb-wire-eof))))))
+                      (mariadb-packet (+ start count) (mariadb-wire-eof conn))))))
 
 (defn mariadb-wire-parameter-literal [value]
   (if (nil? value)
@@ -529,14 +557,14 @@
                                         (mariadb-wire-column (get columns index))))))
     (tcp-write conn (buf-to-binary
                       (mariadb-packet (+ start (count columns) 1)
-                                      (mariadb-wire-eof))))
+                                      (mariadb-wire-eof conn))))
     (doseq [index (range 0 (count rows))]
       (tcp-write conn (buf-to-binary
                         (mariadb-packet (+ start (count columns) 2 index)
                                         (mariadb-wire-row (get rows index) columns)))))
     (tcp-write conn (buf-to-binary
                       (mariadb-packet (+ start (count columns) 2 (count rows))
-                                      (mariadb-wire-eof)))))
+                                      (mariadb-wire-eof conn)))))
 )
 
 (defn mariadb-wire-binary-result [conn sequence rows]
@@ -549,7 +577,7 @@
                                         (mariadb-wire-column (get columns index))))))
     (tcp-write conn (buf-to-binary
                       (mariadb-packet (+ start (count columns) 1)
-                                      (mariadb-wire-eof))))
+                                      (mariadb-wire-eof conn))))
     (doseq [index (range 0 (count rows))]
       (tcp-write conn (buf-to-binary
                         (mariadb-packet (+ start (count columns) 2 index)
@@ -557,7 +585,7 @@
                                           (get rows index) columns)))))
     (tcp-write conn (buf-to-binary
                       (mariadb-packet (+ start (count columns) 2 (count rows))
-                                      (mariadb-wire-eof))))))
+                                      (mariadb-wire-eof conn))))))
 
 ;; Connection libraries issue a small, predictable set of read-only probes
 ;; before the first application statement.  Keep this a whole-statement
@@ -581,10 +609,11 @@
                          "^SET\\s+(collation_connection|collation_server)\\s*=\\s*('utf8_unicode_ci'|'utf8mb4_unicode_ci'|utf8_unicode_ci|utf8mb4_unicode_ci)$")
         {"kind" "ok"}
       (if (regex_match_i sql
-                         "^SET\\s+autocommit\\s*=\\s*(1|ON)$")
-        {"kind" "ok"}
-        (if (regex_match_i sql "^SET\\s+autocommit\\s*=\\s*0$")
-          (throw "SET_AUTOCOMMIT_0_UNSUPPORTED")
+                         "^SET\\s+(@@|SESSION\\s+)?autocommit\\s*=\\s*(0|1|OFF|ON|FALSE|TRUE)$")
+        {"kind" "autocommit"
+         "enabled" (regex_match_i sql "=\\s*(1|ON|TRUE)$")}
+        (if (regex_match_i sql "^SELECT\\s+@@(session\\.)?autocommit$")
+          {"kind" "read-autocommit"}
           (if (regex_match_i sql "^SELECT\\s+1$")
             {"kind" "rows" "rows" [{"1" 1}]}
             (if (regex_match_i sql "^SELECT\\s+@@version$")
@@ -608,15 +637,30 @@
   (try
     (let [setup (mariadb-wire-setup-query query)
           session (get (deref mariadb-wire-sessions) conn)
-          setup-last (and session (get session "setup-last"))]
+          setup-last (and session (get session "setup-last"))
+          setup-kind (get setup "kind")]
       (if (not (nil? setup))
-        (do
-          (swap! mariadb-wire-sessions assoc conn
-                 (assoc session "setup-last" true))
-          (if (= (get setup "kind") "rows")
-            (mariadb-wire-result conn 1 (get setup "rows"))
-            (tcp-write conn (buf-to-binary
-                              (mariadb-packet 1 (mariadb-ok-payload 0 0))))))
+        (if (= setup-kind "autocommit")
+          (let [enabled (get setup "enabled")]
+            (if (and enabled (not (get session "autocommit" true)))
+              (mariadb-wire-finish conn true)
+              nil)
+            (swap! mariadb-wire-sessions assoc conn
+                   (assoc (mariadb-wire-session conn) "autocommit" enabled
+                          "setup-last" false))
+            (tcp-write conn (buf-to-binary (mariadb-packet 1
+                              (mariadb-ok-payload 0 0 (mariadb-wire-status conn))))))
+          (if (= setup-kind "read-autocommit")
+            (let [rows [{"@@autocommit" (if (get session "autocommit" true) 1 0)}]]
+              (if binary? (mariadb-wire-binary-result conn 1 rows)
+                (mariadb-wire-result conn 1 rows)))
+            (do
+              (swap! mariadb-wire-sessions assoc conn
+                     (assoc session "setup-last" true))
+              (if (= setup-kind "rows")
+                (mariadb-wire-result conn 1 (get setup "rows"))
+                (tcp-write conn (buf-to-binary (mariadb-packet 1
+                                  (mariadb-ok-payload 0 0 (mariadb-wire-status conn)))))))))
         (do
           (if (and setup-last
                    (regex_match_i (sql-normalize query) "^DELETE\\s+"))
@@ -634,33 +678,43 @@
           (throw "TRANSACTION_BUSY")
           (do
             (if (= (get ast "op") "BEGIN")
-              (engine-catalog-begin-owner conn)
-              (if (= (get ast "op") "ROLLBACK")
-                (engine-catalog-rollback-owner conn)
-                (engine-catalog-commit-owner conn)))
-            (swap! mariadb-wire-sessions assoc conn
-                   (assoc (get (deref mariadb-wire-sessions) conn)
-                          "transaction-active" (= (get ast "op") "BEGIN")))
+              (mariadb-wire-begin conn)
+              (mariadb-wire-finish conn (= (get ast "op") "COMMIT")))
             (tcp-write conn (buf-to-binary
-                              (mariadb-packet 1 (mariadb-ok-payload 0 0))))))
+                              (mariadb-packet 1
+                                (mariadb-ok-payload 0 0 (mariadb-wire-status conn)))))))
         (if (and (mariadb-wire-mutating? ast)
                  (not (get (get (deref mariadb-wire-sessions) conn)
                            "transaction-active"))
                  (mariadb-wire-other-transaction? conn))
           (throw "TRANSACTION_BUSY")
-          (let [before (if (mariadb-wire-mutating? ast)
+          (let [mutating (mariadb-wire-mutating? ast)
+                ddl (mariadb-wire-ddl? ast)
+                implicit (and mutating (not ddl)
+                              (not (get session "autocommit" true))
+                              (not (get session "transaction-active")))
+                ;; DDL in autocommit-off mode implicitly commits. Keep
+                ;; the existing explicit BEGIN behavior in the default mode.
+                transition (if (and ddl (not (get session "autocommit" true)))
+                             (mariadb-wire-finish conn true)
+                             (if implicit (mariadb-wire-begin conn) nil))
+                durable-write (and mutating
+                                   (not (get (mariadb-wire-session conn)
+                                             "transaction-active")))
+                before (if durable-write
                          (engine-catalog-state)
                          nil)
-                result (if (mariadb-wire-mutating? ast)
-                         (execute-ast ast)
+                result (if mutating
+                         (try (execute-ast ast)
+                           (catch [error]
+                             (if implicit (mariadb-wire-finish conn false) nil)
+                             (throw error)))
                          (mariadb-wire-read-committed conn ast))
                 rows (get result "rows")]
             ;; A successful write outside BEGIN is its own durable commit.
             ;; This happens only after execute-ast succeeds, so failed writes
             ;; never reach the WAL.
-            (if (and (mariadb-wire-mutating? ast)
-                     (not (get (get (deref mariadb-wire-sessions) conn)
-                               "transaction-active")))
+            (if durable-write
               (try
                 (engine-wal-append (engine-wal-path)
                                    {"op" "auto" "ast" ast})
@@ -668,7 +722,7 @@
                   (engine-catalog-restore-state before)
                   (throw error)))
               nil)
-            (if (or (nil? rows) (mariadb-wire-mutating? ast))
+            (if (or (nil? rows) mutating)
               (let [session (get (deref mariadb-wire-sessions) conn)
                     found-rows (and session
                                     (= (bit-and (get session
@@ -684,7 +738,8 @@
                                    (get result "count" 0) 0)))]
                 (tcp-write conn (buf-to-binary
                                   (mariadb-packet 1
-                                    (mariadb-ok-payload affected 0)))))
+                                    (mariadb-ok-payload affected 0
+                                                      (mariadb-wire-status conn))))))
               (if binary?
                 (mariadb-wire-binary-result conn 1 rows)
                 (mariadb-wire-result conn 1 rows))))))))))
@@ -729,11 +784,13 @@
                           "username" (get login "username")
                           "auth-response-length"
                           (get login "auth-response-length")))
-            (tcp-write conn (buf-to-binary (mariadb-packet 2 (mariadb-ok-payload 0 0)))))))))
+            (tcp-write conn (buf-to-binary (mariadb-packet 2
+                              (mariadb-ok-payload 0 0 (mariadb-wire-status conn))))))))))
         (let [command (buf-read-u8 payload 0)]
         (if (= command 14)
           (tcp-write conn (buf-to-binary
-                            (mariadb-packet 1 (mariadb-ok-payload 0 0))))
+                            (mariadb-packet 1
+                              (mariadb-ok-payload 0 0 (mariadb-wire-status conn)))))
         (if (= command 3)
           (mariadb-wire-query conn
                               (mariadb-read-str payload 1 (- (buf-len payload) 1))
@@ -777,7 +834,7 @@
         nil)
       (swap! mariadb-wire-sessions assoc conn
              {"phase" "handshake" "buffer" "" "prepared" {}
-              "next-statement-id" 1 "transaction-active" false})
+              "next-statement-id" 1 "autocommit" true "transaction-active" false})
       (tcp-write conn (buf-to-binary (mariadb-packet 0 (mariadb-handshake-payload)))))
     (if (= event "data")
       (let [state (get (deref mariadb-wire-sessions) conn)
